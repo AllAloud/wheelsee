@@ -41,6 +41,7 @@ Ordinary vertical scrolling, built-in trackpad gestures, other mice, keyboard sh
 - [Research and source admission](docs/research/source-admission.md)
 - [Physical device qualification plan](docs/qualification/hardware-test-plan.md)
 - [Attended hardware runbook](docs/qualification/attended-hardware-runbook.md)
+- [Software & CI qualification receipt (pre-hardware HOLD)](docs/qualification/ci-software-qualification-receipt.md)
 - [Architecture decision records](openspec/adr/README.md)
 - [Active OpenSpec change](openspec/changes/implement-native-thumbwheel-zoom/proposal.md)
 - [Contributing](CONTRIBUTING.md)
