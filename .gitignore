@@ -1,0 +1,21 @@
+# SwiftPM and Xcode
+.build/
+.swiftpm/
+DerivedData/
+build/
+*.xcuserstate
+xcuserdata/
+*.xcscmblueprint
+*.moved-aside
+.DS_Store
+
+# Local signing and qualification
+*.p12
+*.mobileprovision
+*.provisionprofile
+.env
+.env.*
+!.env.example
+/local-evidence/
+/private-notes/
+/artifacts/

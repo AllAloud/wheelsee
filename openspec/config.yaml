@@ -1,0 +1,33 @@
+schema: spec-driven
+
+context: |
+  WheelSee is an MIT, macOS-only AllAloud accessibility utility. A selected
+  physical horizontal thumbwheel SHALL control native macOS screen zoom,
+  without modifier injection or disturbing other input. First qualification
+  target is Logitech MX Master 4, with Options+, OpenLogi and driver-free
+  configurations tested separately. Native Swift, no runtime dependencies.
+  Private platform adapters are isolated, conditional and fail open.
+  Read AGENTS.md, product strategy, architecture, ADRs and source admission.
+  English artifacts; no claims of support until physical evidence.
+
+rules:
+  proposal:
+    - State user need, scope, non-goals, provenance, compatibility and gates.
+  design:
+    - Identify device attribution, precision, platform boundaries, permissions, recovery and resource budgets.
+    - Prefer public APIs and independently implemented native vertical slices.
+  specs:
+    - Use SHALL/MUST and observable WHEN/THEN scenarios.
+    - Include isolation, privacy, accessible recovery and explicit evidence gates.
+  tasks:
+    - Distinguish simulated tests from actual device observations.
+    - Mark complete only with commands, immutable revisions and evidence.
+operations:
+  apply:
+    guidance:
+      - Prefix commits with change ID and preserve evidence.
+      - Run strict validation and applicable macOS quality gates.
+  archive:
+    guidance:
+      - Record tested revision, OS/build, device/transport/driver matrix and acceptance.
+      - Archive only after maintainer approval and no unresolved blocking gates.
