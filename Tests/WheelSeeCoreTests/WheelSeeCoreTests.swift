@@ -459,6 +459,100 @@ final class WheelSeeCoreTests: XCTestCase {
         XCTAssertEqual(engine.classify(otherSenderEvent), .passThrough(.unselectedOrUnknownSender))
     }
 
+    func testSafeAutoRebindAfterUSBReconnectAndRejectsAmbiguousDuplicateMouse() {
+        let initialBolt = DeviceFingerprint(
+            registryEntryID: 0x10002AB48,
+            senderRegistryIDs: [0x10002AB48, 0x10002AB5A],
+            vendorID: 0x046D,
+            productID: 0xC548,
+            locationID: 0x01100000,
+            productName: "USB Receiver",
+            manufacturer: "Logitech",
+            transportRaw: "USB",
+            supportsHorizontalWheel: true
+        )
+        var engine = ZoomClassifierEngine(
+            preferences: WheelSeePreferences(isEnabled: true),
+            permissions: PermissionSnapshot(accessibilityGranted: true, inputMonitoringGranted: false)
+        )
+        engine.registerDevice(initialBolt)
+        engine.applyCalibration(SelectedDeviceCalibration(
+            registryEntryID: initialBolt.registryEntryID,
+            senderRegistryIDs: initialBolt.senderRegistryIDs,
+            localSelectionKey: initialBolt.localSelectionKey,
+            vendorID: initialBolt.vendorID,
+            productID: initialBolt.productID,
+            locationID: initialBolt.locationID,
+            displayName: initialBolt.displayName,
+            transport: initialBolt.transport,
+            attributionMode: .directSenderID,
+            nativeZoomVerified: true,
+            calibratedAtUptimeNs: 1
+        ))
+        XCTAssertEqual(engine.operationalState, .active)
+        XCTAssertNotNil(engine.preferences.autoRebindCalibration)
+
+        // Disconnect fails open immediately while keeping saved autoRebindCalibration.
+        engine.unregisterDevice(registryEntryID: initialBolt.registryEntryID)
+        XCTAssertNil(engine.calibration)
+        XCTAssertFalse(engine.operationalState.isActive)
+        XCTAssertNotNil(engine.preferences.autoRebindCalibration)
+
+        // Reconnect with fresh IORegistry & DriverKit sender IDs -> auto-rebinds unambiguously.
+        let reconnectedBolt = DeviceFingerprint(
+            registryEntryID: 0x100039C9C,
+            senderRegistryIDs: [0x100039C9C, 0x100039CB1],
+            vendorID: 0x046D,
+            productID: 0xC548,
+            locationID: 0x01100000,
+            productName: "USB Receiver",
+            manufacturer: "Logitech",
+            transportRaw: "USB",
+            supportsHorizontalWheel: true
+        )
+        engine.registerDevice(reconnectedBolt)
+        XCTAssertTrue(engine.tryAutoRebind(nowUptimeNs: 200))
+        XCTAssertEqual(engine.operationalState, .active)
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(timestampNs: 300, senderID: 0x100039CB1, lineAxis2: 1)),
+            .emitNativeZoom(NormalizedZoomDelta(isContinuous: false, primaryDelta: 1, fixedPtDelta: 1.0))
+        )
+        // Old stale sender ID MUST NOT match after rebind.
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(timestampNs: 310, senderID: 0x10002AB5A, lineAxis2: 1)),
+            .passThrough(.unselectedOrUnknownSender)
+        )
+
+        // Ambiguous reconnect with two identical mice at different/unmatched locations MUST fail open.
+        engine.unregisterDevice(registryEntryID: reconnectedBolt.registryEntryID)
+        let dupA = DeviceFingerprint(
+            registryEntryID: 0x100040001,
+            senderRegistryIDs: [0x100040001, 0x100040002],
+            vendorID: 0x046D,
+            productID: 0xC548,
+            locationID: 0x02200000,
+            productName: "USB Receiver",
+            manufacturer: "Logitech",
+            transportRaw: "USB",
+            supportsHorizontalWheel: true
+        )
+        let dupB = DeviceFingerprint(
+            registryEntryID: 0x100040003,
+            senderRegistryIDs: [0x100040003, 0x100040004],
+            vendorID: 0x046D,
+            productID: 0xC548,
+            locationID: 0x03300000,
+            productName: "USB Receiver",
+            manufacturer: "Logitech",
+            transportRaw: "USB",
+            supportsHorizontalWheel: true
+        )
+        engine.registerDevice(dupA)
+        engine.registerDevice(dupB)
+        XCTAssertFalse(engine.tryAutoRebind(nowUptimeNs: 500))
+        XCTAssertFalse(engine.operationalState.isActive)
+    }
+
     func testUSBReconnectWithFreshRegistryAndSenderIDsInvalidatesOldAndRecalibratesCleanly() {
         let initialBolt = DeviceFingerprint(
             registryEntryID: 0x10002AB48,

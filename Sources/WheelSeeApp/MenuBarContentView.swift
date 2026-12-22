@@ -79,7 +79,7 @@ struct MenuBarContentView: View {
                     set: { controller.setEnabled($0) }
                 )
             )
-            .disabled(controller.activeCalibration == nil || !controller.permissions.accessibilityGranted)
+            .disabled((controller.activeCalibration == nil && controller.preferences.autoRebindCalibration == nil) || !controller.permissions.accessibilityGranted)
             .accessibilityHint(
                 controller.activeCalibration == nil
                     ? "Calibrate a selected mouse before enabling thumbwheel zoom."

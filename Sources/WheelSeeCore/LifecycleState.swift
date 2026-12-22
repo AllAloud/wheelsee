@@ -115,6 +115,10 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
     public var selectedDeviceKey: String?
     public var selectedDeviceDisplayName: String?
     public var postDestination: ZoomPostDestination
+    /// Previously attended-calibrated direct-sender mouse (no serial numbers) eligible for
+    /// safe automatic rebinding after USB/Bluetooth reconnect, sleep/wake, or app relaunch
+    /// when uniquely connected.
+    public var autoRebindCalibration: SelectedDeviceCalibration?
 
     public init(
         isEnabled: Bool = false,
@@ -123,7 +127,8 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         launchAtLogin: Bool = false,
         selectedDeviceKey: String? = nil,
         selectedDeviceDisplayName: String? = nil,
-        postDestination: ZoomPostDestination = .session
+        postDestination: ZoomPostDestination = .session,
+        autoRebindCalibration: SelectedDeviceCalibration? = nil
     ) {
         self.isEnabled = isEnabled
         self.direction = direction
@@ -132,6 +137,7 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         self.selectedDeviceKey = selectedDeviceKey
         self.selectedDeviceDisplayName = selectedDeviceDisplayName
         self.postDestination = postDestination
+        self.autoRebindCalibration = autoRebindCalibration
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -142,6 +148,7 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         case selectedDeviceKey
         case selectedDeviceDisplayName
         case postDestination
+        case autoRebindCalibration
     }
 
     public init(from decoder: Decoder) throws {
@@ -154,6 +161,7 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         self.selectedDeviceKey = try c.decodeIfPresent(String.self, forKey: .selectedDeviceKey)
         self.selectedDeviceDisplayName = try c.decodeIfPresent(String.self, forKey: .selectedDeviceDisplayName)
         self.postDestination = try c.decodeIfPresent(ZoomPostDestination.self, forKey: .postDestination) ?? .session
+        self.autoRebindCalibration = try c.decodeIfPresent(SelectedDeviceCalibration.self, forKey: .autoRebindCalibration)
     }
 }
 

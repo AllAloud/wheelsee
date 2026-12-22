@@ -55,10 +55,13 @@ public final class WheelSeeController: ObservableObject {
         let loaded = preferencesStore.load()
         let effectiveLocation = postLocation ?? NativeZoomPostLocation(destination: loaded.postDestination)
         self.zoomAdapter = NativeZoomAdapter(postLocation: effectiveLocation)
-        // Never start actively intercepting before live device attribution & calibration
-        // are established in the current session.
+        // Only allow automatic active re-entry on launch if the user previously completed
+        // attended direct-sender calibration and left WheelSee enabled; otherwise start disabled.
         var initialPrefs = loaded
-        initialPrefs.isEnabled = false
+        let canAutoRebind = loaded.isEnabled
+            && loaded.autoRebindCalibration?.attributionMode == .directSenderID
+            && loaded.autoRebindCalibration?.nativeZoomVerified == true
+        initialPrefs.isEnabled = canAutoRebind
         initialPrefs.postDestination = effectiveLocation.destination
         initialPrefs.launchAtLogin = LoginItemController.isEnabled
         let perms = PermissionService.currentSnapshot(inputMonitoringRequired: false)
@@ -155,6 +158,7 @@ public final class WheelSeeController: ObservableObject {
         updated.isEnabled = true
         engineStorage.withLock { bundle in
             bundle.engine.updatePreferences(updated)
+            _ = bundle.engine.tryAutoRebind(nowUptimeNs: DispatchTime.now().uptimeNanoseconds)
         }
         syncPublishedState()
 
@@ -486,7 +490,7 @@ public final class WheelSeeController: ObservableObject {
 
     private func handleDevicesChanged(_ devices: [DeviceFingerprint]) {
         let newIDs = Set(devices.map(\.registryEntryID))
-        engineStorage.withLock { bundle in
+        let rebound: Bool = engineStorage.withLock { bundle in
             let existingIDs = Set(bundle.engine.connectedDevices.keys)
             for removed in existingIDs.subtracting(newIDs) {
                 bundle.engine.unregisterDevice(registryEntryID: removed)
@@ -494,10 +498,14 @@ public final class WheelSeeController: ObservableObject {
             for dev in devices {
                 bundle.engine.registerDevice(dev)
             }
+            return bundle.engine.tryAutoRebind(nowUptimeNs: DispatchTime.now().uptimeNanoseconds)
         }
         connectedDevices = devices
         syncPublishedState()
-        if !operationalState.isActive && !calibrationProgress.isCapturing {
+        if operationalState.isActive && (rebound || scrollTap == nil) {
+            ensureScrollTapRunning(mode: .active)
+            preferencesStore.save(preferences)
+        } else if !operationalState.isActive && !calibrationProgress.isCapturing {
             scrollTap?.stop()
             scrollTap = nil
         }

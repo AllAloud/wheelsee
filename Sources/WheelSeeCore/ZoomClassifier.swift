@@ -195,7 +195,8 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             launchAtLogin: updated.launchAtLogin,
             selectedDeviceKey: updated.selectedDeviceKey,
             selectedDeviceDisplayName: updated.selectedDeviceDisplayName,
-            postDestination: updated.postDestination
+            postDestination: updated.postDestination,
+            autoRebindCalibration: updated.autoRebindCalibration
         )
         if !updated.isEnabled && wasEnabled {
             invalidate(reason: .userDisabled)
@@ -241,10 +242,67 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         calibration = newCalibration
         preferences.selectedDeviceKey = newCalibration.localSelectionKey
         preferences.selectedDeviceDisplayName = newCalibration.displayName
+        if newCalibration.attributionMode == .directSenderID && newCalibration.nativeZoomVerified {
+            preferences.autoRebindCalibration = newCalibration
+        }
         normalizer.reset()
         hidBuffer.clear()
         recoveryPolicy.reset()
         recomputeOperationalState()
+    }
+
+    /// Safely rebinds a previously attended-calibrated `directSenderID` mouse to its fresh
+    /// live IORegistry entry & DriverKit sender IDs after USB/Bluetooth reconnect, sleep/wake,
+    /// or app relaunch — strictly when exactly ONE unambiguous non-trackpad device matches.
+    @discardableResult
+    public mutating func tryAutoRebind(nowUptimeNs: UInt64) -> Bool {
+        guard calibration == nil,
+              preferences.isEnabled,
+              permissions.isAuthorizedForActiveTap,
+              let saved = preferences.autoRebindCalibration,
+              saved.attributionMode == .directSenderID,
+              saved.nativeZoomVerified else {
+            return false
+        }
+
+        let candidates = connectedDevices.values.filter { dev in
+            !dev.isBuiltInOrTrackpad
+                && dev.vendorID == saved.vendorID
+                && dev.productID == saved.productID
+                && dev.transport == saved.transport
+                && !dev.senderRegistryIDs.isEmpty
+        }
+        guard !candidates.isEmpty else {
+            return false
+        }
+
+        let matched: DeviceFingerprint
+        if candidates.count == 1 {
+            matched = candidates[0]
+        } else {
+            let exactLocation = candidates.filter { $0.locationID == saved.locationID }
+            guard exactLocation.count == 1 else {
+                return false
+            }
+            matched = exactLocation[0]
+        }
+
+        let rebound = SelectedDeviceCalibration(
+            registryEntryID: matched.registryEntryID,
+            senderRegistryIDs: matched.senderRegistryIDs,
+            localSelectionKey: matched.localSelectionKey,
+            vendorID: matched.vendorID,
+            productID: matched.productID,
+            locationID: matched.locationID,
+            displayName: matched.displayName,
+            transport: matched.transport,
+            attributionMode: .directSenderID,
+            hidToEventSign: 1,
+            nativeZoomVerified: true,
+            calibratedAtUptimeNs: nowUptimeNs
+        )
+        applyCalibration(rebound)
+        return operationalState.isActive
     }
 
     public mutating func invalidate(reason: InvalidationReason) {
@@ -257,6 +315,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             operationalState = .disabled
         case .userChangedDevice:
             calibration = nil
+            preferences.autoRebindCalibration = nil
             recomputeOperationalState()
         case .deviceDisconnected:
             let name = calibration?.displayName ?? preferences.selectedDeviceDisplayName ?? "Selected mouse"
@@ -274,6 +333,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             operationalState = .error("Event tap disabled repeatedly by macOS; paused safely")
         case .nativeRouteFailed:
             preferences.isEnabled = false
+            preferences.autoRebindCalibration = nil
             if let existing = calibration {
                 calibration = SelectedDeviceCalibration(
                     registryEntryID: existing.registryEntryID,
