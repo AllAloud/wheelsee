@@ -459,6 +459,76 @@ final class WheelSeeCoreTests: XCTestCase {
         XCTAssertEqual(engine.classify(otherSenderEvent), .passThrough(.unselectedOrUnknownSender))
     }
 
+    func testUSBReconnectWithFreshRegistryAndSenderIDsInvalidatesOldAndRecalibratesCleanly() {
+        let initialBolt = DeviceFingerprint(
+            registryEntryID: 0x10002AB48,
+            senderRegistryIDs: [0x10002AB48, 0x10002AB5A],
+            vendorID: 0x046D,
+            productID: 0xC548,
+            locationID: 0x01100000,
+            productName: "USB Receiver",
+            manufacturer: "Logitech",
+            transportRaw: "USB",
+            supportsHorizontalWheel: true
+        )
+        var engine = ZoomClassifierEngine(
+            preferences: WheelSeePreferences(isEnabled: true),
+            permissions: PermissionSnapshot(accessibilityGranted: true, inputMonitoringGranted: false)
+        )
+        engine.registerDevice(initialBolt)
+        engine.applyCalibration(SelectedDeviceCalibration(
+            registryEntryID: initialBolt.registryEntryID,
+            senderRegistryIDs: initialBolt.senderRegistryIDs,
+            localSelectionKey: initialBolt.localSelectionKey,
+            vendorID: initialBolt.vendorID,
+            productID: initialBolt.productID,
+            locationID: initialBolt.locationID,
+            displayName: initialBolt.displayName,
+            transport: initialBolt.transport,
+            attributionMode: .directSenderID,
+            nativeZoomVerified: true,
+            calibratedAtUptimeNs: 1
+        ))
+        XCTAssertEqual(engine.operationalState, .active)
+
+        // Disconnect removes old registryEntryID and fails open immediately.
+        engine.unregisterDevice(registryEntryID: initialBolt.registryEntryID)
+        XCTAssertNil(engine.calibration)
+        XCTAssertFalse(engine.operationalState.isActive)
+
+        // Reconnect assigns brand-new IORegistry & DriverKit sender IDs.
+        let reconnectedBolt = DeviceFingerprint(
+            registryEntryID: 0x100039C9C,
+            senderRegistryIDs: [0x100039C9C, 0x100039CB1],
+            vendorID: 0x046D,
+            productID: 0xC548,
+            locationID: 0x01100000,
+            productName: "USB Receiver",
+            manufacturer: "Logitech",
+            transportRaw: "USB",
+            supportsHorizontalWheel: true
+        )
+        engine.registerDevice(reconnectedBolt)
+        // Must NOT auto-intercept before re-calibration.
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(timestampNs: 100, senderID: 0x100039CB1, lineAxis2: 1)),
+            .passThrough(.inactiveState)
+        )
+
+        var acc = CalibrationAccumulator(targetDevice: reconnectedBolt)
+        acc.observe(scroll: ScrollEventSnapshot(timestampNs: 200, senderID: 0x100039CB1, lineAxis2: 1), recentHIDSamples: [])
+        acc.observe(scroll: ScrollEventSnapshot(timestampNs: 300, senderID: 0x100039CB1, lineAxis2: -1), recentHIDSamples: [])
+        guard let newCal = acc.buildProposedCalibration(nativeZoomVerified: true, nowUptimeNs: 400) else {
+            return XCTFail("Expected clean recalibration after USB reconnect")
+        }
+        engine.applyCalibration(newCal)
+        XCTAssertEqual(engine.operationalState, .active)
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(timestampNs: 500, senderID: 0x100039CB1, lineAxis2: 1)),
+            .emitNativeZoom(NormalizedZoomDelta(isContinuous: false, primaryDelta: 1, fixedPtDelta: 1.0))
+        )
+    }
+
     func testCalibrationAccumulatorSelectsDirectOrBoundedHIDAndRejectsAmbiguity() {
         var directAcc = CalibrationAccumulator(targetDevice: mx4Bluetooth)
         directAcc.observe(

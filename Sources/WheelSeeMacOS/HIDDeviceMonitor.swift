@@ -41,6 +41,12 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
         stop()
     }
 
+    /// Returns `true` when `IOHIDManager` is actively open and delivering live hot-plug
+    /// and raw HID callbacks on its run loop (requires Input Monitoring on modern macOS).
+    public var isLiveHIDMonitoring: Bool {
+        lock.withLock { running && runLoop != nil }
+    }
+
     public func currentDevices() -> [DeviceFingerprint] {
         lock.withLock {
             devicesByRegistryID.values.sorted { lhs, rhs in

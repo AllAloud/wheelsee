@@ -256,10 +256,23 @@ public final class WheelSeeController: ObservableObject {
 
     public func beginCalibration(for device: DeviceFingerprint) {
         refreshPermissions()
+        refreshConnectedDevicesIfNeeded()
         guard permissions.accessibilityGranted else {
             calibrationProgress.statusMessage = "Grant Accessibility permission first."
             return
         }
+
+        // Resolve the latest live DeviceFingerprint so reconnected devices (which get
+        // fresh IORegistry entry & sender IDs) are never calibrated with stale IDs.
+        let liveDevice = connectedDevices.first(where: { $0.registryEntryID == device.registryEntryID })
+            ?? connectedDevices.first(where: { $0.localSelectionKey == device.localSelectionKey })
+            ?? connectedDevices.first(where: {
+                $0.vendorID == device.vendorID
+                    && $0.productID == device.productID
+                    && $0.transport == device.transport
+                    && !$0.isBuiltInOrTrackpad
+            })
+            ?? device
 
         // Disable active interception during calibration so normal input is never disrupted.
         scrollTap?.stop()
@@ -269,15 +282,32 @@ public final class WheelSeeController: ObservableObject {
             var prefs = bundle.engine.preferences
             prefs.isEnabled = false
             bundle.engine.updatePreferences(prefs)
-            bundle.calibrationAccumulator = CalibrationAccumulator(targetDevice: device)
+            bundle.calibrationAccumulator = CalibrationAccumulator(targetDevice: liveDevice)
         }
 
         calibrationProgress = CalibrationProgress()
         calibrationProgress.isCapturing = true
-        calibrationProgress.targetDevice = device
-        calibrationProgress.statusMessage = "Roll ONLY the horizontal thumbwheel on \(device.displayName) slowly a few times..."
+        calibrationProgress.targetDevice = liveDevice
+        calibrationProgress.statusMessage = "Roll ONLY the horizontal thumbwheel on \(liveDevice.displayName) slowly a few times..."
 
         ensureScrollTapRunning(mode: .listenOnly)
+        syncPublishedState()
+    }
+
+    /// Stops the listen-only tap after attribution matches are collected without discarding
+    /// the recorded calibration accumulator.
+    public func stopListening() {
+        if !operationalState.isActive {
+            scrollTap?.stop()
+            scrollTap = nil
+        }
+        calibrationProgress.isCapturing = false
+        if calibrationProgress.directSenderMatches >= 2
+            || (calibrationProgress.hidCorrelatedMatches >= 2 && calibrationProgress.ambiguousEvents == 0) {
+            calibrationProgress.statusMessage = "Listening stopped. Attribution ready — complete Step 3 to confirm native zoom."
+        } else {
+            calibrationProgress.statusMessage = "Listening stopped before attribution matched. Click Start Listen-Only Capture to try again."
+        }
         syncPublishedState()
     }
 
@@ -376,11 +406,8 @@ public final class WheelSeeController: ObservableObject {
             existingHID.stop()
             _ = existingHID.start()
             handleDevicesChanged(existingHID.currentDevices())
-        } else if connectedDevices.isEmpty {
-            let discovered = HIDDeviceMonitor.enumerateConnectedPointingDevicesReadOnly()
-            if !discovered.isEmpty {
-                handleDevicesChanged(discovered)
-            }
+        } else {
+            refreshConnectedDevicesIfNeeded()
         }
         if !perms.isAuthorizedForActiveTap && !calibrationProgress.isCapturing {
             scrollTap?.stop()
@@ -484,6 +511,17 @@ public final class WheelSeeController: ObservableObject {
             bundle.engine.invalidate(reason: reason)
         }
         syncPublishedState()
+    }
+
+    /// When live IOHIDManager hot-plug monitoring is unavailable (Accessibility-only mode),
+    /// refresh the read-only IORegistry device snapshot so USB/Bluetooth disconnect and
+    /// reconnect always invalidate stale registry IDs and pick up fresh sender IDs.
+    private func refreshConnectedDevicesIfNeeded() {
+        guard !(hidMonitor?.isLiveHIDMonitoring ?? false) else { return }
+        let discovered = HIDDeviceMonitor.enumerateConnectedPointingDevicesReadOnly()
+        if discovered != connectedDevices {
+            handleDevicesChanged(discovered)
+        }
     }
 
     private func pollHealthAndPermissions() {

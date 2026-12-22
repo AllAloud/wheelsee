@@ -130,9 +130,9 @@ struct CalibrationWindowView: View {
 
                         if controller.calibrationProgress.isCapturing {
                             Button("Stop Listening") {
-                                controller.cancelCalibration()
+                                controller.stopListening()
                             }
-                            .accessibilityHint("Stops listen-only capture immediately.")
+                            .accessibilityHint("Stops listen-only capture without discarding matched attribution.")
                         }
                     }
                 }
