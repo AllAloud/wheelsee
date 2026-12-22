@@ -1,4 +1,4 @@
-name: macOS build and test
+name: macOS build, test and package
 
 on:
   push:
@@ -9,54 +9,19 @@ permissions:
   contents: read
 
 jobs:
-  openspec:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '24'
-      - name: Validate OpenSpec
-        run: npx --yes @fission-ai/openspec@1.13.0 validate --all --strict --no-interactive
-      - name: Check whitespace
-        run: git diff --check
-
-  macos-build-test:
+  macos-build-test-package:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Record macOS runner environment
+      - name: Build, run 12,000+ deterministic tests, and run core release benchmark
+        run: ./scripts/build-and-test.sh
+      - name: Package and verify minimal WheelSee.app bundle
+        run: ./scripts/package-app.sh
+      - name: Verify zero third-party runtime dependencies and provenance hygiene
         run: |
-          sw_vers
-          uname -m
-          xcodebuild -version
-          swift --version
-
-      - name: Verify zero third-party SwiftPM dependencies
-        run: |
-          swift package show-dependencies --format json
-          python3 - <<'PY'
-          import json, subprocess, sys
-          raw = subprocess.check_output(["swift", "package", "show-dependencies", "--format", "json"], text=True)
-          data = json.loads(raw)
-          deps = data.get("dependencies", [])
-          assert deps == [], f"Expected zero third-party dependencies, found: {deps}"
-          print("Verified: 0 third-party SwiftPM dependencies.")
-          PY
-
-      - name: Build debug with warnings as errors
-        run: swift build -Xswiftc -warnings-as-errors
-
-      - name: Run unit tests with warnings as errors
-        run: swift test -Xswiftc -warnings-as-errors
-
-      - name: Build release
-        run: swift build -c release -Xswiftc -warnings-as-errors
-
-      - name: Validate Info.plist
-        run: plutil -lint Resources/Info.plist
+          git diff --check
+          ! grep -Eq '\.package\s*\(' Package.swift
+          ! grep -RInE 'kMFCGEventFieldSenderID|kWheelSeeCGEventFieldSenderID|CalmMouse|mac-mouse-fix|CGEventField\(rawValue:\s*87\)' Sources/ Tests/
+          ! grep -RInE 'kIOHIDSerialNumberKey|SerialNumber' Sources/

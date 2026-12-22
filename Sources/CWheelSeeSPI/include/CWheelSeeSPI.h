@@ -1,53 +1,91 @@
-#ifndef WHEELSEESPI_H
-#define WHEELSEESPI_H
+/*
+ * CWheelSeeSPI.h
+ * Isolated, guarded CoreGraphics / IOHID private constant and symbol bridge.
+ *
+ * Original WheelSee code is licensed under the MIT License.
+ *
+ * Factual integer constants WS_CGEVENT_FIELD_EVENT_TYPE (55),
+ * WS_CGS_EVENT_ZOOM (28), and WS_CGS_EVENT_GESTURE (29) are independently
+ * documented in Apple WebKit Tools/TestRunnerShared/spi/CoreGraphicsTestSPI.h
+ * (commit 2b067ff578ade4f1c1278693ab92fa5e28ac9dd4, Apple Inc., BSD-2-Clause-style).
+ * No upstream source code is copied. See THIRD_PARTY_NOTICES.md.
+ */
+
+#ifndef CWHEELSEE_SPI_H
+#define CWHEELSEE_SPI_H
 
 #include <stdbool.h>
 #include <stdint.h>
-#include <CoreGraphics/CoreGraphics.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/*
- * Independently documented constants from Apple's permissive WebKit source:
- *   Repository: WebKit/WebKit @ 2b067ff578ade4f1c1278693ab92fa5e28ac9dd4
- *   File: Tools/TestRunnerShared/spi/CoreGraphicsTestSPI.h
- *   Copyright (C) 2016 Apple Inc. (BSD-2-Clause)
- *
- * Field 55 stores the CGEvent type; 28 corresponds to kCGSEventZoom.
- * These are private platform values with no public API contract. WheelSee
- * isolates all accesses here, verifies round-trip behavior before use, and
- * fails open whenever unavailable.
- */
-static const uint32_t WHEELSEESPI_EVENT_TYPE_FIELD = 55U;
-static const int64_t WHEELSEESPI_EVENT_TYPE_ZOOM = 28LL;
+static const uint32_t WS_CGEVENT_FIELD_EVENT_TYPE = 55U;
+static const int64_t WS_CGS_EVENT_ZOOM = 28LL;
+static const int64_t WS_CGS_EVENT_GESTURE = 29LL;
 
-typedef struct {
-    bool has_copy_iohid_event;
-    bool has_iohid_event_get_sender_id;
-    bool zoom_field_roundtrip_ok;
-} WheelSeeSPICapabilities;
+/* Unique user-data origin tag ("WSEEZOOM") stamped on WheelSee-generated events. */
+static const int64_t WS_ORIGIN_MARKER_MAGIC = 0x575345455A4F4F4DLL;
 
-/// Probes dynamic SPI symbol availability and tests a local, unposted
-/// scroll event round-trip for event type field 55 = 28.
-WheelSeeSPICapabilities wheelsee_spi_probe_capabilities(void);
+typedef enum {
+    WSZoomConstructOK = 0,
+    WSZoomConstructZeroDelta = 1,
+    WSZoomConstructNullEvent = 2,
+    WSZoomConstructStampFailed = 3,
+    WSZoomConstructUnsupportedPlatform = 4
+} WSZoomConstructStatus;
 
-/// Reads the raw integer value of event type field 55 from a CGEvent.
-int64_t wheelsee_spi_get_event_type_field(CGEventRef _Nonnull event);
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 
-/// Stamps native Accessibility Zoom type (28) into event type field (55)
-/// and verifies read-back equals 28. Returns false if stamping fails.
-bool wheelsee_spi_stamp_zoom_event(CGEventRef _Nonnull event);
+/// Returns the raw CoreGraphics event type stored in private field 55,
+/// or -1 if `event` is NULL.
+int64_t ws_cgevent_get_raw_event_type(CGEventRef _Nullable event);
 
-/// Resolves the 64-bit IORegistryEntryID sender identity attached to a CGEvent
-/// via dynamically looked-up CGEventCopyIOHIDEvent + IOHIDEventGetSenderID.
-/// Returns true and writes a non-zero sender ID on success; otherwise writes 0
-/// and returns false.
-bool wheelsee_spi_copy_sender_id(CGEventRef _Nonnull event, uint64_t * _Nonnull out_sender_id);
+/// Stamps native macOS Zoom event type (28) into private field 55 of `event`,
+/// then reads the field back to confirm the assignment took effect.
+/// Note: `true` confirms field assignment only; it does NOT prove visual zoom.
+bool ws_cgevent_stamp_native_zoom_type(CGEventRef _Nullable event);
+
+/// Constructs a fresh, phaseless, modifier-free vertical scroll CGEvent carrying
+/// the normalized displacement, marks `kCGEventSourceUserData` with `originMarker`,
+/// stamps native Zoom type (28) via field 55, and verifies field-55 readback.
+/// Returns NULL on any error so callers fail open without consuming source input.
+/// Caller owns the returned CGEventRef (ARC-managed in Swift via CF_RETURNS_RETAINED).
+CGEventRef _Nullable ws_cgevent_create_native_zoom(
+    CGEventSourceRef _Nullable source,
+    bool isContinuous,
+    int32_t primaryDelta,
+    double fixedPtDelta,
+    int64_t originMarker,
+    WSZoomConstructStatus * _Nullable outStatus
+) CF_RETURNS_RETAINED;
+
+/// Performs a side-effect-free in-memory self-check: constructs a dummy native
+/// zoom event, verifies field 55 == 28 and origin marker, and releases it
+/// without posting.
+bool ws_spi_zoom_field_self_check(void);
+
+/// Dynamically probes availability of `CGEventCopyIOHIDEvent` and
+/// `IOHIDEventGetSenderID` via `dlsym`. Safe if either symbol is absent.
+bool ws_spi_sender_id_available(void);
+
+/// Reads the IOKit sender registry ID associated with `event` using the
+/// dynamically resolved `CGEventCopyIOHIDEvent` + `IOHIDEventGetSenderID` bridge.
+/// Returns 0 if unavailable, NULL, or if the event has no hardware sender ID.
+uint64_t ws_cgevent_copy_sender_id(CGEventRef _Nullable event);
+
+#else
+
+bool ws_spi_zoom_field_self_check(void);
+bool ws_spi_sender_id_available(void);
+
+#endif
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* WHEELSEESPI_H */
+#endif /* CWHEELSEE_SPI_H */
