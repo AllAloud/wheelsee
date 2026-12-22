@@ -65,9 +65,14 @@ private func runCheckEnv() {
     print("Nonexclusive HID open:  \(started)")
     print("Pointing devices found: \(devices.count)")
     for dev in devices {
+        let sendersText = dev.senderRegistryIDs
+            .sorted()
+            .map { String(format: "0x%llX", $0) }
+            .joined(separator: ",")
         print(String(
-            format: "  - regID=0x%llX vid=0x%04X pid=0x%04X transport=%@ hwheel=%@ trackpad=%@ name=%@",
+            format: "  - regID=0x%llX senders=[%@] vid=0x%04X pid=0x%04X transport=%@ hwheel=%@ trackpad=%@ name=%@",
             dev.registryEntryID,
+            sendersText,
             dev.vendorID,
             dev.productID,
             dev.transport.displayLabel,
@@ -93,6 +98,9 @@ private func runListen(seconds: Int) {
                 names.removeAll()
                 for d in devices {
                     names[d.registryEntryID] = d.displayName
+                    for senderID in d.senderRegistryIDs {
+                        names[senderID] = d.displayName
+                    }
                 }
             }
         },

@@ -394,6 +394,71 @@ final class WheelSeeCoreTests: XCTestCase {
         }
     }
 
+    func testDriverKitDescendantEventServiceSenderIDMatchesSelectedDeviceOnly() {
+        // Real macOS DriverKit topology observed on MX Master 4 via Logi Bolt:
+        // IOHIDDeviceGetService() returns AppleUserUSBHostHIDDevice (0x10002AB48),
+        // while IOHIDEventGetSenderID() returns its descendant AppleUserHIDEventDriver (0x10002AB5A).
+        let boltDevice = DeviceFingerprint(
+            registryEntryID: 0x10002AB48,
+            senderRegistryIDs: [0x10002AB48, 0x10002AB5A],
+            vendorID: 0x046D,
+            productID: 0xC548,
+            locationID: 0x01100000,
+            productName: "USB Receiver",
+            manufacturer: "Logitech",
+            transportRaw: "USB",
+            supportsHorizontalWheel: true,
+            isBuiltInOrTrackpad: false
+        )
+
+        var acc = CalibrationAccumulator(targetDevice: boltDevice)
+        acc.observe(
+            scroll: ScrollEventSnapshot(timestampNs: 10_000_000, senderID: 0x10002AB5A, isContinuous: false, lineAxis2: -1, pointAxis2: -4, fixedPtAxis2: -0.396),
+            recentHIDSamples: []
+        )
+        acc.observe(
+            scroll: ScrollEventSnapshot(timestampNs: 20_000_000, senderID: 0x10002AB5A, isContinuous: false, lineAxis2: -1, pointAxis2: -13, fixedPtAxis2: -1.270),
+            recentHIDSamples: []
+        )
+        guard let cal = acc.buildProposedCalibration(nativeZoomVerified: true, nowUptimeNs: 30_000_000) else {
+            return XCTFail("Expected directSenderID calibration for DriverKit descendant senderID")
+        }
+        XCTAssertEqual(cal.attributionMode, .directSenderID)
+        XCTAssertTrue(cal.matchesSenderID(0x10002AB5A))
+        XCTAssertFalse(cal.matchesSenderID(0x100033FCD))
+
+        var engine = ZoomClassifierEngine(
+            preferences: WheelSeePreferences(isEnabled: true),
+            permissions: PermissionSnapshot(accessibilityGranted: true, inputMonitoringGranted: true)
+        )
+        engine.registerDevice(boltDevice)
+        engine.applyCalibration(cal)
+        XCTAssertEqual(engine.operationalState, .active)
+
+        let targetEvent = ScrollEventSnapshot(
+            timestampNs: 40_000_000,
+            senderID: 0x10002AB5A,
+            isContinuous: false,
+            lineAxis2: -2,
+            pointAxis2: -27,
+            fixedPtAxis2: -2.667
+        )
+        XCTAssertEqual(
+            engine.classify(targetEvent),
+            .emitNativeZoom(NormalizedZoomDelta(isContinuous: false, primaryDelta: -2, fixedPtDelta: -2.0))
+        )
+
+        let otherSenderEvent = ScrollEventSnapshot(
+            timestampNs: 45_000_000,
+            senderID: 0x100033FCD,
+            isContinuous: false,
+            lineAxis2: -2,
+            pointAxis2: -27,
+            fixedPtAxis2: -2.667
+        )
+        XCTAssertEqual(engine.classify(otherSenderEvent), .passThrough(.unselectedOrUnknownSender))
+    }
+
     func testCalibrationAccumulatorSelectsDirectOrBoundedHIDAndRejectsAmbiguity() {
         var directAcc = CalibrationAccumulator(targetDevice: mx4Bluetooth)
         directAcc.observe(

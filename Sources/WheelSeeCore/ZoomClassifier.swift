@@ -277,6 +277,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             if let existing = calibration {
                 calibration = SelectedDeviceCalibration(
                     registryEntryID: existing.registryEntryID,
+                    senderRegistryIDs: existing.senderRegistryIDs,
                     localSelectionKey: existing.localSelectionKey,
                     vendorID: existing.vendorID,
                     productID: existing.productID,
@@ -396,7 +397,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         // 4. Positive selected-device attribution (no name/PID/last-active heuristics).
         switch cal.attributionMode {
         case .directSenderID:
-            guard snapshot.senderID != 0, snapshot.senderID == cal.registryEntryID else {
+            guard cal.matchesSenderID(snapshot.senderID) else {
                 counters.passedThrough &+= 1
                 return .passThrough(.unselectedOrUnknownSender)
             }
@@ -404,7 +405,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         case .boundedHIDCorrelation:
             if snapshot.senderID != 0 {
                 // If an event DOES carry a positive senderID, it MUST match our selected device.
-                guard snapshot.senderID == cal.registryEntryID else {
+                guard cal.matchesSenderID(snapshot.senderID) else {
                     counters.passedThrough &+= 1
                     return .passThrough(.unselectedOrUnknownSender)
                 }

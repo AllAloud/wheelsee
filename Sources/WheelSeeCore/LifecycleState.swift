@@ -218,7 +218,7 @@ public struct CalibrationAccumulator: Sendable, Equatable {
         }
 
         if scroll.senderID != 0 {
-            if scroll.senderID == targetDevice.registryEntryID {
+            if targetDevice.matchesSenderID(scroll.senderID) {
                 directSenderMatches += 1
             } else {
                 ambiguousEvents += 1
@@ -267,6 +267,7 @@ public struct CalibrationAccumulator: Sendable, Equatable {
         if directSenderMatches >= minimumSamples {
             return SelectedDeviceCalibration(
                 registryEntryID: targetDevice.registryEntryID,
+                senderRegistryIDs: targetDevice.senderRegistryIDs,
                 localSelectionKey: targetDevice.localSelectionKey,
                 vendorID: targetDevice.vendorID,
                 productID: targetDevice.productID,
@@ -283,6 +284,7 @@ public struct CalibrationAccumulator: Sendable, Equatable {
             let sign = hidSameSignCount >= hidOppositeSignCount ? 1 : -1
             return SelectedDeviceCalibration(
                 registryEntryID: targetDevice.registryEntryID,
+                senderRegistryIDs: targetDevice.senderRegistryIDs,
                 localSelectionKey: targetDevice.localSelectionKey,
                 vendorID: targetDevice.vendorID,
                 productID: targetDevice.productID,

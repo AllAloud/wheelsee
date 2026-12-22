@@ -231,9 +231,11 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
         let builtInFlag = (intProperty(device, key: kIOHIDBuiltInKey) ?? 0) != 0
         let looksLikeTrackpad = productName.lowercased().contains("trackpad")
         let hasHorizontalWheel = deviceSupportsHorizontalPan(device)
+        let senderRegistryIDs = collectEventServiceSenderIDs(for: service, rootEntryID: entryID)
 
         return DeviceFingerprint(
             registryEntryID: entryID,
+            senderRegistryIDs: senderRegistryIDs,
             vendorID: vendorID,
             productID: productID,
             locationID: locationID,
@@ -243,6 +245,59 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
             supportsHorizontalWheel: hasHorizontalWheel,
             isBuiltInOrTrackpad: builtInFlag || looksLikeTrackpad
         )
+    }
+
+    /// Walks the IORegistry subtree under `service` off the hot path to collect
+    /// descendant `IOHIDEventService` entry IDs (e.g., DriverKit `AppleUserHIDEventDriver`),
+    /// which macOS reports as `IOHIDEventGetSenderID` on scroll `CGEvent`s.
+    private static func collectEventServiceSenderIDs(
+        for service: io_service_t,
+        rootEntryID: UInt64
+    ) -> Set<UInt64> {
+        var ids: Set<UInt64> = [rootEntryID]
+        var iterator: io_iterator_t = IO_OBJECT_NULL
+        let kr = IORegistryEntryCreateIterator(
+            service,
+            kIOServicePlane,
+            IOOptionBits(kIORegistryIterateRecursively),
+            &iterator
+        )
+        guard kr == KERN_SUCCESS, iterator != IO_OBJECT_NULL else {
+            return ids
+        }
+        defer { IOObjectRelease(iterator) }
+
+        while true {
+            let child = IOIteratorNext(iterator)
+            guard child != IO_OBJECT_NULL else { break }
+            defer { IOObjectRelease(child) }
+            if isHIDEventService(child) {
+                var childID: UInt64 = 0
+                if IORegistryEntryGetRegistryEntryID(child, &childID) == KERN_SUCCESS, childID != 0 {
+                    ids.insert(childID)
+                }
+            }
+        }
+        return ids
+    }
+
+    private static func isHIDEventService(_ entry: io_registry_entry_t) -> Bool {
+        if IOObjectConformsTo(entry, "IOHIDEventService") != 0 {
+            return true
+        }
+        // DriverKit HID event services (e.g., AppleUserHIDEventService) publish their
+        // user-space class hierarchy in the "IOUserClasses" IORegistry property.
+        if let raw = IORegistryEntryCreateCFProperty(
+            entry,
+            "IOUserClasses" as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() as? [String] {
+            if raw.contains("IOHIDEventService") || raw.contains("IOUserHIDEventService") {
+                return true
+            }
+        }
+        return false
     }
 
     private static func intProperty(_ device: IOHIDDevice, key: String) -> Int? {
