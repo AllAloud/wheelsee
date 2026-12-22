@@ -143,6 +143,7 @@ public final class ScrollEventTap: @unchecked Sendable {
                 self.machPort = nil
                 self.runLoop = nil
                 self.runLoopSource = nil
+                self.workerThread = nil
                 self.running = false
             }
         }

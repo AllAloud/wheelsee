@@ -141,6 +141,20 @@ struct CalibrationWindowView: View {
 
             GroupBox("Step 3 — Visually Confirm Native Screen Zoom") {
                 VStack(alignment: .leading, spacing: 8) {
+                    Picker(
+                        "Event destination",
+                        selection: Binding<ZoomPostDestination>(
+                            get: { controller.preferences.postDestination },
+                            set: { controller.setPostDestination($0) }
+                        )
+                    ) {
+                        ForEach(ZoomPostDestination.allCases, id: \.self) { dest in
+                            Text(dest.displayName).tag(dest)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityLabel("Native zoom event post destination")
+
                     Text("Send one modest native zoom pulse (+2 px). Use the Restore button or Option+Command+8 / Control+scroll to return to 100%.")
                         .font(.caption)
                         .foregroundStyle(.secondary)

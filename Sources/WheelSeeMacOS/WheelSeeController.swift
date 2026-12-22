@@ -40,7 +40,7 @@ public final class WheelSeeController: ObservableObject {
 
     private let engineStorage: LockedBox<EngineStateBundle>
     private let preferencesStore: PreferencesStore
-    private let zoomAdapter: NativeZoomAdapter
+    private var zoomAdapter: NativeZoomAdapter
     private let lifecycleMonitor = SystemLifecycleMonitor()
     private var hidMonitor: HIDDeviceMonitor?
     private var scrollTap: ScrollEventTap?
@@ -48,16 +48,18 @@ public final class WheelSeeController: ObservableObject {
 
     public init(
         preferencesStore: PreferencesStore = PreferencesStore(),
-        postLocation: NativeZoomPostLocation = .session,
+        postLocation: NativeZoomPostLocation? = nil,
         autoStart: Bool = false
     ) {
         self.preferencesStore = preferencesStore
-        self.zoomAdapter = NativeZoomAdapter(postLocation: postLocation)
         let loaded = preferencesStore.load()
+        let effectiveLocation = postLocation ?? NativeZoomPostLocation(destination: loaded.postDestination)
+        self.zoomAdapter = NativeZoomAdapter(postLocation: effectiveLocation)
         // Never start actively intercepting before live device attribution & calibration
         // are established in the current session.
         var initialPrefs = loaded
         initialPrefs.isEnabled = false
+        initialPrefs.postDestination = effectiveLocation.destination
         initialPrefs.launchAtLogin = LoginItemController.isEnabled
         let perms = PermissionService.currentSnapshot(inputMonitoringRequired: false)
         let initialEngine = ZoomClassifierEngine(preferences: initialPrefs, permissions: perms)
@@ -178,6 +180,40 @@ public final class WheelSeeController: ObservableObject {
         engineStorage.withLock { bundle in
             bundle.engine.updatePreferences(updated)
         }
+        syncPublishedState()
+        preferencesStore.save(preferences)
+    }
+
+    public func setPostDestination(_ destination: ZoomPostDestination) {
+        guard preferences.postDestination != destination else { return }
+        zoomAdapter = NativeZoomAdapter(postLocation: NativeZoomPostLocation(destination: destination))
+        var updated = preferences
+        updated.postDestination = destination
+        // Changing the native post destination invalidates prior visual zoom confirmation.
+        updated.isEnabled = false
+        scrollTap?.stop()
+        scrollTap = nil
+        engineStorage.withLock { bundle in
+            bundle.engine.updatePreferences(updated)
+            bundle.engine.invalidate(reason: .driverOrTopologyChanged)
+        }
+        calibrationProgress.nativeZoomTestSent = false
+        calibrationProgress.nativeZoomUserConfirmed = false
+        syncPublishedState()
+        preferencesStore.save(preferences)
+    }
+
+    public func resetCalibration() {
+        scrollTap?.stop()
+        scrollTap = nil
+        engineStorage.withLock { bundle in
+            bundle.calibrationAccumulator = nil
+            var updated = bundle.engine.preferences
+            updated.isEnabled = false
+            bundle.engine.updatePreferences(updated)
+            bundle.engine.invalidate(reason: .userChangedDevice)
+        }
+        calibrationProgress = CalibrationProgress()
         syncPublishedState()
         preferencesStore.save(preferences)
     }
@@ -326,12 +362,19 @@ public final class WheelSeeController: ObservableObject {
     }
 
     public func refreshPermissions() {
+        let previouslyHadIM = permissions.inputMonitoringGranted
         let requiresIM: Bool = engineStorage.withLock { bundle in
             bundle.engine.calibration?.attributionMode == .boundedHIDCorrelation
         }
         let perms = PermissionService.currentSnapshot(inputMonitoringRequired: requiresIM)
         engineStorage.withLock { bundle in
             bundle.engine.updatePermissions(perms)
+        }
+        // If Input Monitoring transitioned from denied -> granted while running, restart the
+        // nonexclusive HID monitor so macOS begins delivering raw wheel samples immediately.
+        if !previouslyHadIM && perms.inputMonitoringGranted, let existingHID = hidMonitor {
+            existingHID.stop()
+            _ = existingHID.start()
         }
         if !perms.isAuthorizedForActiveTap && !calibrationProgress.isCapturing {
             scrollTap?.stop()

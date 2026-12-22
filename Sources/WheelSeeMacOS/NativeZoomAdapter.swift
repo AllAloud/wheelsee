@@ -7,6 +7,20 @@ public enum NativeZoomPostLocation: String, Sendable, CaseIterable {
     case session = "session"
     case hid = "hid"
 
+    public init(destination: ZoomPostDestination) {
+        switch destination {
+        case .session: self = .session
+        case .hid: self = .hid
+        }
+    }
+
+    public var destination: ZoomPostDestination {
+        switch self {
+        case .session: return .session
+        case .hid: return .hid
+        }
+    }
+
     public var cgTapLocation: CGEventTapLocation {
         switch self {
         case .session: return .cgSessionEventTap

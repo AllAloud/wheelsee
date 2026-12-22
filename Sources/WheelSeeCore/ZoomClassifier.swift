@@ -194,7 +194,8 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             sensitivity: updated.sensitivity,
             launchAtLogin: updated.launchAtLogin,
             selectedDeviceKey: updated.selectedDeviceKey,
-            selectedDeviceDisplayName: updated.selectedDeviceDisplayName
+            selectedDeviceDisplayName: updated.selectedDeviceDisplayName,
+            postDestination: updated.postDestination
         )
         if !updated.isEnabled && wasEnabled {
             invalidate(reason: .userDisabled)

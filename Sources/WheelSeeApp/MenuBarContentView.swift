@@ -146,9 +146,18 @@ struct MenuBarContentView: View {
             }
 
             if let cal = controller.activeCalibration {
-                Text("Calibrated: \(cal.displayName) (\(cal.attributionMode.rawValue))")
+                HStack {
+                    Text("Calibrated: \(cal.displayName) (\(cal.attributionMode.rawValue), \(controller.preferences.postDestination.displayName))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Clear") {
+                        controller.resetCalibration()
+                    }
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Clear calibration")
+                    .accessibilityHint("Clears the current mouse calibration and returns WheelSee to pass-through mode.")
+                }
             } else {
                 Text("Not calibrated for this session. All scrolling passes through unchanged.")
                     .font(.caption2)

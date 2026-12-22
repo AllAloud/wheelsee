@@ -92,6 +92,20 @@ public enum InvalidationReason: String, Sendable, Equatable {
     case userChangedDevice
 }
 
+/// Qualified CoreGraphics post tap destination for native Accessibility Zoom events.
+/// Selected and confirmed during attended Gate A / calibration.
+public enum ZoomPostDestination: String, Codable, Sendable, CaseIterable, Equatable {
+    case session
+    case hid
+
+    public var displayName: String {
+        switch self {
+        case .session: return "Session Tap"
+        case .hid: return "HID Tap"
+        }
+    }
+}
+
 /// Local-only persisted preferences (never includes serial numbers, telemetry, or credentials).
 public struct WheelSeePreferences: Codable, Sendable, Equatable {
     public var isEnabled: Bool
@@ -100,6 +114,7 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
     public var launchAtLogin: Bool
     public var selectedDeviceKey: String?
     public var selectedDeviceDisplayName: String?
+    public var postDestination: ZoomPostDestination
 
     public init(
         isEnabled: Bool = false,
@@ -107,7 +122,8 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         sensitivity: Double = 1.0,
         launchAtLogin: Bool = false,
         selectedDeviceKey: String? = nil,
-        selectedDeviceDisplayName: String? = nil
+        selectedDeviceDisplayName: String? = nil,
+        postDestination: ZoomPostDestination = .session
     ) {
         self.isEnabled = isEnabled
         self.direction = direction
@@ -115,6 +131,29 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         self.launchAtLogin = launchAtLogin
         self.selectedDeviceKey = selectedDeviceKey
         self.selectedDeviceDisplayName = selectedDeviceDisplayName
+        self.postDestination = postDestination
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled
+        case direction
+        case sensitivity
+        case launchAtLogin
+        case selectedDeviceKey
+        case selectedDeviceDisplayName
+        case postDestination
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+        self.direction = try c.decodeIfPresent(ZoomDirection.self, forKey: .direction) ?? .normal
+        let rawSens = try c.decodeIfPresent(Double.self, forKey: .sensitivity) ?? 1.0
+        self.sensitivity = DeltaNormalizer.clampSensitivity(rawSens)
+        self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
+        self.selectedDeviceKey = try c.decodeIfPresent(String.self, forKey: .selectedDeviceKey)
+        self.selectedDeviceDisplayName = try c.decodeIfPresent(String.self, forKey: .selectedDeviceDisplayName)
+        self.postDestination = try c.decodeIfPresent(ZoomPostDestination.self, forKey: .postDestination) ?? .session
     }
 }
 

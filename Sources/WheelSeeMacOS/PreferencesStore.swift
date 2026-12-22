@@ -32,7 +32,8 @@ public final class PreferencesStore: Sendable {
             sensitivity: decoded.sensitivity,
             launchAtLogin: decoded.launchAtLogin,
             selectedDeviceKey: decoded.selectedDeviceKey,
-            selectedDeviceDisplayName: decoded.selectedDeviceDisplayName
+            selectedDeviceDisplayName: decoded.selectedDeviceDisplayName,
+            postDestination: decoded.postDestination
         )
     }
 

@@ -70,5 +70,37 @@ final class WheelSeeMacOSTests: XCTestCase {
         XCTAssertTrue(store.save(savedPrefs))
         let reloaded = store.load()
         XCTAssertEqual(reloaded, savedPrefs)
+
+        // Verify postDestination persistence (.hid) and backward compatibility when field is absent.
+        var hidPrefs = savedPrefs
+        hidPrefs.postDestination = .hid
+        XCTAssertTrue(store.save(hidPrefs))
+        XCTAssertEqual(store.load().postDestination, .hid)
+
+        let legacyJSON = """
+        {"direction":"normal","isEnabled":false,"launchAtLogin":false,"sensitivity":1.5}
+        """
+        try? legacyJSON.data(using: .utf8)?.write(to: fileURL)
+        let decodedLegacy = store.load()
+        XCTAssertEqual(decodedLegacy.postDestination, .session)
+        XCTAssertEqual(decodedLegacy.sensitivity, 1.5, accuracy: 1e-9)
+    }
+
+    func testDiscreteAndNegativeNativeZoomEventConstruction() {
+        let adapter = NativeZoomAdapter(postLocation: .hid)
+        XCTAssertEqual(adapter.postLocation.destination, .hid)
+        let delta = NormalizedZoomDelta(isContinuous: false, primaryDelta: -3, fixedPtDelta: -3.0)
+        let (maybeEvent, status) = adapter.constructEvent(for: delta)
+        XCTAssertEqual(status, WSZoomConstructOK)
+        guard let event = maybeEvent else {
+            XCTFail("Expected non-nil discrete zoom event")
+            return
+        }
+        XCTAssertEqual(ws_cgevent_get_raw_event_type(event), WheelSeeEventConstants.nativeZoomEventType)
+        XCTAssertEqual(event.getIntegerValueField(.eventSourceUserData), WheelSeeEventConstants.originMarker)
+        XCTAssertEqual(event.getIntegerValueField(.scrollWheelEventIsContinuous), 0)
+        XCTAssertEqual(event.getIntegerValueField(.scrollWheelEventDeltaAxis1), -3)
+        XCTAssertEqual(event.getIntegerValueField(.scrollWheelEventDeltaAxis2), 0)
+        XCTAssertEqual(event.flags.rawValue, 0)
     }
 }

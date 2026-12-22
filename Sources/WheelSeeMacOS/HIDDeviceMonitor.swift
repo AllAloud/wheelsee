@@ -125,6 +125,7 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
             self.lock.withLock {
                 self.manager = nil
                 self.runLoop = nil
+                self.thread = nil
                 self.running = false
                 self.devicesByRegistryID.removeAll()
                 self.registryIDByDevicePtr.removeAll()
