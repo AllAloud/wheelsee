@@ -1,0 +1,458 @@
+import AppKit
+import Combine
+import CWheelSeeSPI
+import Foundation
+import WheelSeeCore
+
+public struct CalibrationProgress: Sendable, Equatable {
+    public var isCapturing: Bool = false
+    public var targetDevice: DeviceFingerprint?
+    public var directSenderMatches: Int = 0
+    public var hidCorrelatedMatches: Int = 0
+    public var ambiguousEvents: Int = 0
+    public var nativeZoomTestSent: Bool = false
+    public var nativeZoomUserConfirmed: Bool = false
+    public var statusMessage: String = "Select a mouse and roll its horizontal thumbwheel."
+
+    public init() {}
+}
+
+/// Main-actor coordinator binding the pure `ZoomClassifierEngine` to the macOS adapters,
+/// accessible UI state, permission polling, attended calibration, and safe fail-open shutdown.
+@MainActor
+public final class WheelSeeController: ObservableObject {
+    @Published public private(set) var operationalState: OperationalState = .disabled
+    @Published public private(set) var permissions: PermissionSnapshot
+    @Published public private(set) var preferences: WheelSeePreferences
+    @Published public private(set) var connectedDevices: [DeviceFingerprint] = []
+    @Published public private(set) var activeCalibration: SelectedDeviceCalibration?
+    @Published public private(set) var counters: ClassificationCounters = ClassificationCounters()
+    @Published public private(set) var latencySummary: LatencyHistogram.Summary = LatencyHistogram().summary()
+    @Published public private(set) var calibrationProgress = CalibrationProgress()
+    @Published public private(set) var lastLoginItemError: String?
+    @Published public private(set) var spiSelfCheckPassed: Bool
+    @Published public private(set) var senderBridgeAvailable: Bool
+
+    private let engineLock = UnfairLock()
+    private var engine: ZoomClassifierEngine
+    private var calibrationAccumulator: CalibrationAccumulator?
+    private let preferencesStore: PreferencesStore
+    private let zoomAdapter: NativeZoomAdapter
+    private let lifecycleMonitor = SystemLifecycleMonitor()
+    private var hidMonitor: HIDDeviceMonitor?
+    private var scrollTap: ScrollEventTap?
+    private var permissionTimer: Timer?
+
+    public init(
+        preferencesStore: PreferencesStore = PreferencesStore(),
+        postLocation: NativeZoomPostLocation = .session
+    ) {
+        self.preferencesStore = preferencesStore
+        self.zoomAdapter = NativeZoomAdapter(postLocation: postLocation)
+        let loaded = preferencesStore.load()
+        // Never start actively intercepting before live device attribution & calibration
+        // are established in the current session.
+        var initialPrefs = loaded
+        initialPrefs.isEnabled = false
+        let perms = PermissionService.currentSnapshot(inputMonitoringRequired: false)
+
+        self.preferences = initialPrefs
+        self.permissions = perms
+        self.spiSelfCheckPassed = NativeZoomAdapter.performInMemorySelfCheck()
+        self.senderBridgeAvailable = ws_spi_sender_id_available()
+        self.engine = ZoomClassifierEngine(preferences: initialPrefs, permissions: perms)
+        self.operationalState = self.engine.operationalState
+    }
+
+    public func startServices() {
+        refreshPermissions()
+
+        if hidMonitor == nil {
+            let monitor = HIDDeviceMonitor(
+                onDevicesChanged: { [weak self] devices in
+                    Task { @MainActor [weak self] in
+                        self?.handleDevicesChanged(devices)
+                    }
+                },
+                onRawSample: { [weak self] sample in
+                    self?.handleRawHIDSample(sample)
+                }
+            )
+            _ = monitor.start()
+            self.hidMonitor = monitor
+            handleDevicesChanged(monitor.currentDevices())
+        }
+
+        lifecycleMonitor.start { [weak self] reason in
+            self?.handleInvalidation(reason)
+        }
+
+        if permissionTimer == nil {
+            permissionTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.pollHealthAndPermissions()
+                }
+            }
+        }
+    }
+
+    public func stopAllAndQuit() {
+        disableImmediately()
+        permissionTimer?.invalidate()
+        permissionTimer = nil
+        lifecycleMonitor.stop()
+        hidMonitor?.stop()
+        hidMonitor = nil
+        NSApplication.shared.terminate(nil)
+    }
+
+    /// Immediate fail-open disable path: tears down event tap, resets transient state,
+    /// and restores normal horizontal scrolling without changing OS or driver preferences.
+    public func disableImmediately() {
+        scrollTap?.stop()
+        scrollTap = nil
+        engineLock.withLock {
+            calibrationAccumulator = nil
+            engine.invalidate(reason: .userDisabled)
+        }
+        syncPublishedState()
+        preferencesStore.save(preferences)
+    }
+
+    public func setEnabled(_ enabled: Bool) {
+        if !enabled {
+            disableImmediately()
+            return
+        }
+
+        refreshPermissions()
+        guard spiSelfCheckPassed else {
+            engineLock.withLock {
+                engine.invalidate(reason: .nativeRouteFailed)
+            }
+            syncPublishedState()
+            return
+        }
+
+        var updated = preferences
+        updated.isEnabled = true
+        engineLock.withLock {
+            engine.updatePreferences(updated)
+        }
+        syncPublishedState()
+
+        if operationalState.isActive {
+            ensureScrollTapRunning(mode: .active)
+        }
+        preferencesStore.save(preferences)
+    }
+
+    public func setDirection(_ direction: ZoomDirection) {
+        var updated = preferences
+        updated.direction = direction
+        engineLock.withLock {
+            engine.updatePreferences(updated)
+        }
+        syncPublishedState()
+        preferencesStore.save(preferences)
+    }
+
+    public func setSensitivity(_ sensitivity: Double) {
+        var updated = preferences
+        updated.sensitivity = DeltaNormalizer.clampSensitivity(sensitivity)
+        engineLock.withLock {
+            engine.updatePreferences(updated)
+        }
+        syncPublishedState()
+        preferencesStore.save(preferences)
+    }
+
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            try LoginItemController.setEnabled(enabled)
+            lastLoginItemError = nil
+            var updated = preferences
+            updated.launchAtLogin = enabled
+            engineLock.withLock {
+                engine.updatePreferences(updated)
+            }
+            syncPublishedState()
+            preferencesStore.save(preferences)
+        } catch {
+            lastLoginItemError = error.localizedDescription
+        }
+    }
+
+    public func selectDevice(_ device: DeviceFingerprint) {
+        var updated = preferences
+        updated.selectedDeviceKey = device.localSelectionKey
+        updated.selectedDeviceDisplayName = device.displayName
+        updated.isEnabled = false
+        scrollTap?.stop()
+        scrollTap = nil
+        engineLock.withLock {
+            calibrationAccumulator = nil
+            engine.updatePreferences(updated)
+        }
+        calibrationProgress = CalibrationProgress()
+        calibrationProgress.targetDevice = device
+        calibrationProgress.statusMessage = "Ready to calibrate \(device.displayName)."
+        syncPublishedState()
+        preferencesStore.save(preferences)
+    }
+
+    // MARK: - Attended calibration flow
+
+    public func beginCalibration(for device: DeviceFingerprint) {
+        refreshPermissions()
+        guard permissions.accessibilityGranted else {
+            calibrationProgress.statusMessage = "Grant Accessibility permission first."
+            return
+        }
+
+        // Disable active interception during calibration so normal input is never disrupted.
+        scrollTap?.stop()
+        scrollTap = nil
+
+        engineLock.withLock {
+            var prefs = engine.preferences
+            prefs.isEnabled = false
+            engine.updatePreferences(prefs)
+            calibrationAccumulator = CalibrationAccumulator(targetDevice: device)
+        }
+
+        calibrationProgress = CalibrationProgress()
+        calibrationProgress.isCapturing = true
+        calibrationProgress.targetDevice = device
+        calibrationProgress.statusMessage = "Roll ONLY the horizontal thumbwheel on \(device.displayName) slowly a few times..."
+
+        ensureScrollTapRunning(mode: .listenOnly)
+        syncPublishedState()
+    }
+
+    public func cancelCalibration() {
+        engineLock.withLock {
+            calibrationAccumulator = nil
+        }
+        if !operationalState.isActive {
+            scrollTap?.stop()
+            scrollTap = nil
+        }
+        calibrationProgress.isCapturing = false
+        calibrationProgress.statusMessage = "Calibration cancelled."
+        syncPublishedState()
+    }
+
+    /// Sends a single bounded, modest native Zoom pulse (+2 pixels) during attended
+    /// calibration so the user can visually confirm real macOS screen magnification.
+    public func runAttendedZoomPulseTest(direction: Int32 = 2) {
+        guard spiSelfCheckPassed else {
+            calibrationProgress.statusMessage = "Native zoom SPI self-check failed; route unavailable."
+            return
+        }
+        let delta = NormalizedZoomDelta(
+            isContinuous: true,
+            primaryDelta: direction,
+            fixedPtDelta: Double(direction)
+        )
+        let outcome = zoomAdapter.emit(delta: delta)
+        if outcome.succeeded {
+            calibrationProgress.nativeZoomTestSent = true
+            calibrationProgress.statusMessage = "Sent one modest native zoom pulse. Did your Mac screen magnify?"
+        } else {
+            calibrationProgress.nativeZoomTestSent = false
+            calibrationProgress.statusMessage = outcome.reason ?? "Native zoom pulse failed."
+        }
+    }
+
+    /// Finalizes calibration ONLY after attribution matched AND user explicitly confirmed
+    /// real visible native macOS screen magnification.
+    @discardableResult
+    public func confirmCalibrationAndEnable(enableImmediately: Bool = true) -> Bool {
+        let proposed: SelectedDeviceCalibration? = engineLock.withLock {
+            guard let acc = calibrationAccumulator else { return nil }
+            return acc.buildProposedCalibration(
+                nativeZoomVerified: true,
+                nowUptimeNs: DispatchTime.now().uptimeNanoseconds,
+                minimumSamples: 2
+            )
+        }
+
+        guard let cal = proposed else {
+            calibrationProgress.statusMessage = "Attribution not yet proven. Roll the selected thumbwheel again without touching other mice or trackpads."
+            return false
+        }
+
+        scrollTap?.stop()
+        scrollTap = nil
+
+        engineLock.withLock {
+            calibrationAccumulator = nil
+            engine.applyCalibration(cal)
+            if enableImmediately {
+                var prefs = engine.preferences
+                prefs.isEnabled = true
+                engine.updatePreferences(prefs)
+            }
+        }
+
+        calibrationProgress.isCapturing = false
+        calibrationProgress.nativeZoomUserConfirmed = true
+        calibrationProgress.statusMessage = "Calibrated \(cal.displayName) via \(cal.attributionMode.rawValue)."
+        syncPublishedState()
+
+        if operationalState.isActive {
+            ensureScrollTapRunning(mode: .active)
+        }
+        preferencesStore.save(preferences)
+        return true
+    }
+
+    public func refreshPermissions() {
+        let requiresIM: Bool = engineLock.withLock {
+            engine.calibration?.attributionMode == .boundedHIDCorrelation
+        }
+        let perms = PermissionService.currentSnapshot(inputMonitoringRequired: requiresIM)
+        engineLock.withLock {
+            engine.updatePermissions(perms)
+        }
+        if !perms.isAuthorizedForActiveTap && !calibrationProgress.isCapturing {
+            scrollTap?.stop()
+            scrollTap = nil
+        }
+        syncPublishedState()
+    }
+
+    // MARK: - Internal event & health coordination
+
+    private func ensureScrollTapRunning(mode: ScrollEventTap.Mode) {
+        scrollTap?.stop()
+        let tap = ScrollEventTap(
+            mode: mode,
+            zoomAdapter: zoomAdapter,
+            classifyHandler: { [weak self] snapshot in
+                guard let self else { return .passThrough(.inactiveState) }
+                return self.engineLock.withLock {
+                    self.engine.classify(snapshot)
+                }
+            },
+            diagnosticObserver: { [weak self] snapshot in
+                self?.observeForCalibrationIfActive(snapshot)
+            },
+            tapDisabledHandler: { [weak self] timestampNs in
+                guard let self else { return false }
+                let allow = self.engineLock.withLock {
+                    self.engine.handleTapDisabled(at: timestampNs)
+                }
+                if !allow {
+                    Task { @MainActor [weak self] in
+                        self?.syncPublishedState()
+                    }
+                }
+                return allow
+            },
+            emitFailureHandler: { [weak self] _ in
+                guard let self else { return }
+                self.engineLock.withLock {
+                    self.engine.invalidate(reason: .nativeRouteFailed)
+                }
+                Task { @MainActor [weak self] in
+                    self?.scrollTap?.stop()
+                    self?.scrollTap = nil
+                    self?.syncPublishedState()
+                }
+            }
+        )
+        if tap.start() {
+            self.scrollTap = tap
+        } else {
+            engineLock.withLock {
+                engine.invalidate(reason: .permissionRevoked)
+            }
+            syncPublishedState()
+        }
+    }
+
+    private nonisolated func handleRawHIDSample(_ sample: RawHIDWheelSample) {
+        engineLock.withLock {
+            engine.recordRawHIDSample(sample)
+        }
+    }
+
+    private nonisolated func observeForCalibrationIfActive(_ snapshot: ScrollEventSnapshot) {
+        let updatedCounts: (direct: Int, hid: Int, ambiguous: Int)? = engineLock.withLock {
+            guard var acc = calibrationAccumulator else { return nil }
+            let recent = engine.hidBuffer.snapshotChronological()
+            acc.observe(scroll: snapshot, recentHIDSamples: recent)
+            calibrationAccumulator = acc
+            return (acc.directSenderMatches, acc.hidCorrelatedMatches, acc.ambiguousEvents)
+        }
+        if let updatedCounts {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.calibrationProgress.directSenderMatches = updatedCounts.direct
+                self.calibrationProgress.hidCorrelatedMatches = updatedCounts.hid
+                self.calibrationProgress.ambiguousEvents = updatedCounts.ambiguous
+                if updatedCounts.direct >= 2 {
+                    self.calibrationProgress.statusMessage = "Direct sender identity confirmed (\(updatedCounts.direct) events). Test native zoom next."
+                } else if updatedCounts.hid >= 2 && updatedCounts.ambiguous == 0 {
+                    self.calibrationProgress.statusMessage = "Bounded HID correlation confirmed (\(updatedCounts.hid) events). Test native zoom next."
+                }
+            }
+        }
+    }
+
+    private func handleDevicesChanged(_ devices: [DeviceFingerprint]) {
+        let newIDs = Set(devices.map(\.registryEntryID))
+        engineLock.withLock {
+            let existingIDs = Set(engine.connectedDevices.keys)
+            for removed in existingIDs.subtracting(newIDs) {
+                engine.unregisterDevice(registryEntryID: removed)
+            }
+            for dev in devices {
+                engine.registerDevice(dev)
+            }
+        }
+        connectedDevices = devices
+        syncPublishedState()
+        if !operationalState.isActive && !calibrationProgress.isCapturing {
+            scrollTap?.stop()
+            scrollTap = nil
+        }
+    }
+
+    private func handleInvalidation(_ reason: InvalidationReason) {
+        scrollTap?.stop()
+        scrollTap = nil
+        engineLock.withLock {
+            calibrationAccumulator = nil
+            engine.invalidate(reason: reason)
+        }
+        syncPublishedState()
+    }
+
+    private func pollHealthAndPermissions() {
+        refreshPermissions()
+        if let tap = scrollTap {
+            latencySummary = tap.latencySummary()
+        }
+        syncPublishedState()
+    }
+
+    private func syncPublishedState() {
+        let snap = engineLock.withLock {
+            (
+                engine.operationalState,
+                engine.permissions,
+                engine.preferences,
+                engine.calibration,
+                engine.counters
+            )
+        }
+        operationalState = snap.0
+        permissions = snap.1
+        preferences = snap.2
+        activeCalibration = snap.3
+        counters = snap.4
+    }
+}

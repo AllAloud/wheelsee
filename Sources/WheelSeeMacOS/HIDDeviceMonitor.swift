@@ -1,0 +1,299 @@
+import CoreFoundation
+import Foundation
+import IOKit
+import IOKit.hid
+import WheelSeeCore
+
+/// Nonexclusive IOHIDManager observer that discovers pointing devices, caches non-PII
+/// metadata outside the hot event-tap callback, and records raw horizontal/vertical
+/// wheel ticks for bounded correlation when vendor drivers strip CGEvent sender IDs.
+///
+/// Guarantees:
+/// - Opens IOHIDManager strictly with `kIOHIDOptionsTypeNone` (nonexclusive, never seizes).
+/// - Never queries or logs hardware serial numbers.
+/// - Runs on its own dedicated CFRunLoop thread so hot CGEventTap callbacks never block.
+public final class HIDDeviceMonitor: @unchecked Sendable {
+    public typealias DevicesChangedHandler = @Sendable ([DeviceFingerprint]) -> Void
+    public typealias RawSampleHandler = @Sendable (RawHIDWheelSample) -> Void
+
+    private let lock = UnfairLock()
+    private var manager: IOHIDManager?
+    private var thread: Thread?
+    private var runLoop: CFRunLoop?
+    private var running = false
+    private var devicesByRegistryID: [UInt64: DeviceFingerprint] = [:]
+    private var registryIDByDevicePtr: [UnsafeRawPointer: UInt64] = [:]
+
+    private let onDevicesChanged: DevicesChangedHandler
+    private let onRawSample: RawSampleHandler
+
+    public init(
+        onDevicesChanged: @escaping DevicesChangedHandler,
+        onRawSample: @escaping RawSampleHandler
+    ) {
+        self.onDevicesChanged = onDevicesChanged
+        self.onRawSample = onRawSample
+    }
+
+    deinit {
+        stop()
+    }
+
+    public func currentDevices() -> [DeviceFingerprint] {
+        lock.withLock {
+            devicesByRegistryID.values.sorted { lhs, rhs in
+                if lhs.displayName != rhs.displayName {
+                    return lhs.displayName < rhs.displayName
+                }
+                return lhs.registryEntryID < rhs.registryEntryID
+            }
+        }
+    }
+
+    @discardableResult
+    public func start() -> Bool {
+        let alreadyRunning = lock.withLock { () -> Bool in
+            if running { return true }
+            running = true
+            return false
+        }
+        if alreadyRunning { return true }
+
+        let ready = DispatchSemaphore(value: 0)
+        var startSucceeded = false
+
+        let worker = Thread { [weak self] in
+            guard let self else {
+                ready.signal()
+                return
+            }
+            let rl = CFRunLoopGetCurrent()
+            let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+
+            let mouseMatch: [String: Any] = [
+                kIOHIDDeviceUsagePageKey as String: kHIDPage_GenericDesktop,
+                kIOHIDDeviceUsageKey as String: kHIDUsage_GD_Mouse
+            ]
+            let pointerMatch: [String: Any] = [
+                kIOHIDDeviceUsagePageKey as String: kHIDPage_GenericDesktop,
+                kIOHIDDeviceUsageKey as String: kHIDUsage_GD_Pointer
+            ]
+            IOHIDManagerSetDeviceMatchingMultiple(mgr, [mouseMatch, pointerMatch] as CFArray)
+
+            let context = Unmanaged.passUnretained(self).toOpaque()
+            IOHIDManagerRegisterDeviceMatchingCallback(mgr, hidDeviceMatchedCallback, context)
+            IOHIDManagerRegisterDeviceRemovalCallback(mgr, hidDeviceRemovedCallback, context)
+            IOHIDManagerRegisterInputValueCallback(mgr, hidInputValueCallback, context)
+
+            IOHIDManagerScheduleWithRunLoop(mgr, rl, CFRunLoopMode.defaultMode.rawValue)
+            let openResult = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
+            if openResult != kIOReturnSuccess {
+                IOHIDManagerUnscheduleFromRunLoop(mgr, rl, CFRunLoopMode.defaultMode.rawValue)
+                self.lock.withLock {
+                    self.running = false
+                }
+                startSucceeded = false
+                ready.signal()
+                return
+            }
+
+            self.lock.withLock {
+                self.manager = mgr
+                self.runLoop = rl
+            }
+
+            // Snapshot already-connected devices immediately.
+            if let existingSet = IOHIDManagerCopyDevices(mgr) as? Set<IOHIDDevice> {
+                for dev in existingSet {
+                    self.handleDeviceMatched(dev)
+                }
+            }
+
+            startSucceeded = true
+            ready.signal()
+            CFRunLoopRun()
+
+            IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
+            IOHIDManagerUnscheduleFromRunLoop(mgr, rl, CFRunLoopMode.defaultMode.rawValue)
+            self.lock.withLock {
+                self.manager = nil
+                self.runLoop = nil
+                self.running = false
+                self.devicesByRegistryID.removeAll()
+                self.registryIDByDevicePtr.removeAll()
+            }
+        }
+        worker.name = "org.allaloud.wheelsee.hid-monitor"
+        worker.qualityOfService = .userInteractive
+        lock.withLock {
+            self.thread = worker
+        }
+        worker.start()
+        _ = ready.wait(timeout: .now() + 2.0)
+        return startSucceeded
+    }
+
+    public func stop() {
+        let rl: CFRunLoop? = lock.withLock {
+            running = false
+            return runLoop
+        }
+        if let rl {
+            CFRunLoopStop(rl)
+        }
+    }
+
+    fileprivate func handleDeviceMatched(_ device: IOHIDDevice) {
+        guard let fingerprint = Self.buildFingerprint(for: device) else {
+            return
+        }
+        let devPtr = Unmanaged.passUnretained(device).toOpaque()
+        let updatedList: [DeviceFingerprint] = lock.withLock {
+            registryIDByDevicePtr[UnsafeRawPointer(devPtr)] = fingerprint.registryEntryID
+            devicesByRegistryID[fingerprint.registryEntryID] = fingerprint
+            return devicesByRegistryID.values.sorted { $0.displayName < $1.displayName }
+        }
+        onDevicesChanged(updatedList)
+    }
+
+    fileprivate func handleDeviceRemoved(_ device: IOHIDDevice) {
+        let devPtr = Unmanaged.passUnretained(device).toOpaque()
+        let updatedList: [DeviceFingerprint]? = lock.withLock {
+            guard let regID = registryIDByDevicePtr.removeValue(forKey: UnsafeRawPointer(devPtr)) else {
+                return nil
+            }
+            devicesByRegistryID.removeValue(forKey: regID)
+            return devicesByRegistryID.values.sorted { $0.displayName < $1.displayName }
+        }
+        if let updatedList {
+            onDevicesChanged(updatedList)
+        }
+    }
+
+    fileprivate func handleInputValue(_ value: IOHIDValue) {
+        let element = IOHIDValueGetElement(value)
+        let usagePage = IOHIDElementGetUsagePage(element)
+        let usage = IOHIDElementGetUsage(element)
+
+        let axis: HIDWheelAxis
+        if usagePage == UInt32(kHIDPage_Consumer) && usage == UInt32(kHIDUsage_Csmr_ACPan) {
+            axis = .horizontal
+        } else if usagePage == UInt32(kHIDPage_GenericDesktop) && usage == UInt32(kHIDUsage_GD_Wheel) {
+            axis = .vertical
+        } else {
+            return
+        }
+
+        let delta = Int64(IOHIDValueGetIntegerValue(value))
+        guard delta != 0 else { return }
+
+        let device = IOHIDElementGetDevice(element)
+        let devPtr = Unmanaged.passUnretained(device).toOpaque()
+        let registryID: UInt64? = lock.withLock {
+            registryIDByDevicePtr[UnsafeRawPointer(devPtr)]
+        }
+        guard let registryID, registryID != 0 else { return }
+
+        let sample = RawHIDWheelSample(
+            timestampNs: DispatchTime.now().uptimeNanoseconds,
+            registryEntryID: registryID,
+            axis: axis,
+            rawDelta: delta
+        )
+        onRawSample(sample)
+    }
+
+    private static func buildFingerprint(for device: IOHIDDevice) -> DeviceFingerprint? {
+        let service = IOHIDDeviceGetService(device)
+        guard service != IO_OBJECT_NULL else {
+            return nil
+        }
+        var entryID: UInt64 = 0
+        let kr = IORegistryEntryGetRegistryEntryID(service, &entryID)
+        guard kr == KERN_SUCCESS, entryID != 0 else {
+            return nil
+        }
+
+        let vendorID = intProperty(device, key: kIOHIDVendorIDKey) ?? 0
+        let productID = intProperty(device, key: kIOHIDProductIDKey) ?? 0
+        let locationID = UInt32(truncatingIfNeeded: intProperty(device, key: kIOHIDLocationIDKey) ?? 0)
+        let productName = stringProperty(device, key: kIOHIDProductKey) ?? ""
+        let manufacturer = stringProperty(device, key: kIOHIDManufacturerKey) ?? ""
+        let transportRaw = stringProperty(device, key: kIOHIDTransportKey) ?? ""
+        let builtInFlag = (intProperty(device, key: kIOHIDBuiltInKey) ?? 0) != 0
+        let looksLikeTrackpad = productName.lowercased().contains("trackpad")
+        let hasHorizontalWheel = deviceSupportsHorizontalPan(device)
+
+        return DeviceFingerprint(
+            registryEntryID: entryID,
+            vendorID: vendorID,
+            productID: productID,
+            locationID: locationID,
+            productName: productName,
+            manufacturer: manufacturer,
+            transportRaw: transportRaw,
+            supportsHorizontalWheel: hasHorizontalWheel,
+            isBuiltInOrTrackpad: builtInFlag || looksLikeTrackpad
+        )
+    }
+
+    private static func intProperty(_ device: IOHIDDevice, key: String) -> Int? {
+        guard let raw = IOHIDDeviceGetProperty(device, key as CFString) else { return nil }
+        return (raw as? NSNumber)?.intValue
+    }
+
+    private static func stringProperty(_ device: IOHIDDevice, key: String) -> String? {
+        guard let raw = IOHIDDeviceGetProperty(device, key as CFString) else { return nil }
+        return raw as? String
+    }
+
+    private static func deviceSupportsHorizontalPan(_ device: IOHIDDevice) -> Bool {
+        guard let elements = IOHIDDeviceCopyMatchingElements(
+            device,
+            nil,
+            IOOptionBits(kIOHIDOptionsTypeNone)
+        ) as? [IOHIDElement] else {
+            return false
+        }
+        for element in elements {
+            if IOHIDElementGetUsagePage(element) == UInt32(kHIDPage_Consumer)
+                && IOHIDElementGetUsage(element) == UInt32(kHIDUsage_Csmr_ACPan) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+private func hidDeviceMatchedCallback(
+    _ context: UnsafeMutableRawPointer?,
+    _ result: IOReturn,
+    _ sender: UnsafeMutableRawPointer?,
+    _ device: IOHIDDevice
+) {
+    guard let context else { return }
+    let monitor = Unmanaged<HIDDeviceMonitor>.fromOpaque(context).takeUnretainedValue()
+    monitor.handleDeviceMatched(device)
+}
+
+private func hidDeviceRemovedCallback(
+    _ context: UnsafeMutableRawPointer?,
+    _ result: IOReturn,
+    _ sender: UnsafeMutableRawPointer?,
+    _ device: IOHIDDevice
+) {
+    guard let context else { return }
+    let monitor = Unmanaged<HIDDeviceMonitor>.fromOpaque(context).takeUnretainedValue()
+    monitor.handleDeviceRemoved(device)
+}
+
+private func hidInputValueCallback(
+    _ context: UnsafeMutableRawPointer?,
+    _ result: IOReturn,
+    _ sender: UnsafeMutableRawPointer?,
+    _ value: IOHIDValue
+) {
+    guard let context else { return }
+    let monitor = Unmanaged<HIDDeviceMonitor>.fromOpaque(context).takeUnretainedValue()
+    monitor.handleInputValue(value)
+}

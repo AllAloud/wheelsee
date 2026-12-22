@@ -37,6 +37,7 @@ typedef enum {
 } WSZoomConstructStatus;
 
 #if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 
 /// Returns the raw CoreGraphics event type stored in private field 55,
@@ -52,7 +53,7 @@ bool ws_cgevent_stamp_native_zoom_type(CGEventRef _Nullable event);
 /// the normalized displacement, marks `kCGEventSourceUserData` with `originMarker`,
 /// stamps native Zoom type (28) via field 55, and verifies field-55 readback.
 /// Returns NULL on any error so callers fail open without consuming source input.
-/// Caller owns the returned CGEventRef.
+/// Caller owns the returned CGEventRef (ARC-managed in Swift via CF_RETURNS_RETAINED).
 CGEventRef _Nullable ws_cgevent_create_native_zoom(
     CGEventSourceRef _Nullable source,
     bool isContinuous,
@@ -60,7 +61,7 @@ CGEventRef _Nullable ws_cgevent_create_native_zoom(
     double fixedPtDelta,
     int64_t originMarker,
     WSZoomConstructStatus * _Nullable outStatus
-);
+) CF_RETURNS_RETAINED;
 
 /// Performs a side-effect-free in-memory self-check: constructs a dummy native
 /// zoom event, verifies field 55 == 28 and origin marker, and releases it
