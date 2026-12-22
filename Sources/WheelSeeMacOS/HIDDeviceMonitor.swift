@@ -67,7 +67,14 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
                 ready.signal()
                 return
             }
-            let rl = CFRunLoopGetCurrent()
+            guard let rl = CFRunLoopGetCurrent() else {
+                self.lock.withLock {
+                    self.running = false
+                }
+                startSucceeded.set(false)
+                ready.signal()
+                return
+            }
             let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
 
             let mouseMatch: [String: Any] = [
@@ -124,7 +131,7 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
             }
         }
         worker.name = "org.allaloud.wheelsee.hid-monitor"
-        worker.qualityOfService = .userInteractive
+        worker.qualityOfService = QualityOfService.userInteractive
         lock.withLock {
             self.thread = worker
         }

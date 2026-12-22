@@ -28,7 +28,11 @@ struct WheelSeeApp: App {
                 .frame(minWidth: 460, minHeight: 460)
                 .onAppear {
                     controller.startServices()
-                    NSApp.activate(ignoringOtherApps: true)
+                    if #available(macOS 14.0, *) {
+                        NSApplication.shared.activate()
+                    } else {
+                        NSApplication.shared.activate(ignoringOtherApps: true)
+                    }
                 }
         }
         .windowResizability(.contentSize)

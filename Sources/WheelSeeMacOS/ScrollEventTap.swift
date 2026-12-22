@@ -115,7 +115,13 @@ public final class ScrollEventTap: @unchecked Sendable {
                 ready.signal()
                 return
             }
-            let rl = CFRunLoopGetCurrent()
+            guard let rl = CFRunLoopGetCurrent() else {
+                CFMachPortInvalidate(port)
+                self.lock.withLock { self.running = false }
+                created.set(false)
+                ready.signal()
+                return
+            }
             CFRunLoopAddSource(rl, source, .commonModes)
             CGEvent.tapEnable(tap: port, enable: true)
 
@@ -141,7 +147,7 @@ public final class ScrollEventTap: @unchecked Sendable {
             }
         }
         thread.name = "org.allaloud.wheelsee.scroll-tap"
-        thread.qualityOfService = .userInteractive
+        thread.qualityOfService = QualityOfService.userInteractive
         lock.withLock {
             self.workerThread = thread
         }
