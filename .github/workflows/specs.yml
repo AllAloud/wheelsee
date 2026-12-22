@@ -2,7 +2,7 @@ name: OpenSpec validation
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/**']
     paths: ['openspec/**', 'docs/**', 'AGENTS.md', '.github/workflows/specs.yml']
   pull_request:
     paths: ['openspec/**', 'docs/**', 'AGENTS.md', '.github/workflows/specs.yml']

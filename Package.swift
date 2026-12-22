@@ -10,6 +10,7 @@ let package = Package(
         .library(name: "WheelSeeCore", targets: ["WheelSeeCore"]),
         .library(name: "CWheelSeeSPI", targets: ["CWheelSeeSPI"]),
         .library(name: "WheelSeeMacOS", targets: ["WheelSeeMacOS"]),
+        .executable(name: "WheelSee", targets: ["WheelSee"]),
         .executable(name: "wheelsee-probe", targets: ["wheelsee-probe"]),
         .executable(name: "wheelsee-bench", targets: ["wheelsee-bench"])
     ],
@@ -41,6 +42,15 @@ let package = Package(
                 .linkedFramework("CoreGraphics", .when(platforms: [.macOS])),
                 .linkedFramework("IOKit", .when(platforms: [.macOS])),
                 .linkedFramework("ServiceManagement", .when(platforms: [.macOS]))
+            ]
+        ),
+        .executableTarget(
+            name: "WheelSee",
+            dependencies: ["WheelSeeCore", "WheelSeeMacOS"],
+            path: "Sources/WheelSeeApp",
+            linkerSettings: [
+                .linkedFramework("AppKit", .when(platforms: [.macOS])),
+                .linkedFramework("SwiftUI", .when(platforms: [.macOS]))
             ]
         ),
         .executableTarget(

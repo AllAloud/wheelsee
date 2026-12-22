@@ -1,0 +1,47 @@
+import AppKit
+import SwiftUI
+import WheelSeeCore
+import WheelSeeMacOS
+
+@main
+struct WheelSeeApp: App {
+    @StateObject private var controller = WheelSeeController()
+
+    var body: some Scene {
+        MenuBarExtra {
+            MenuBarContentView(controller: controller)
+                .onAppear {
+                    controller.startServices()
+                }
+        } label: {
+            Label {
+                Text("WheelSee")
+            } icon: {
+                Image(systemName: menuBarSymbolName)
+            }
+            .accessibilityLabel("WheelSee: \(controller.operationalState.statusTitle)")
+        }
+        .menuBarExtraStyle(.window)
+
+        Window("WheelSee Calibration", id: "calibration") {
+            CalibrationWindowView(controller: controller)
+                .frame(minWidth: 460, minHeight: 440)
+                .onAppear {
+                    controller.startServices()
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+        }
+        .windowResizability(.contentSize)
+    }
+
+    private var menuBarSymbolName: String {
+        switch controller.operationalState {
+        case .active:
+            return "plus.magnifyingglass"
+        case .permissionRequired, .error, .routeUnqualified:
+            return "exclamationmark.magnifyingglass"
+        default:
+            return "magnifyingglass"
+        }
+    }
+}

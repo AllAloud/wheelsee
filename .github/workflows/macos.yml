@@ -1,4 +1,4 @@
-name: macOS build and test
+name: macOS build, test and package
 
 on:
   push:
@@ -9,16 +9,19 @@ permissions:
   contents: read
 
 jobs:
-  macos-build-test:
+  macos-build-test-package:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build and run deterministic tests
+      - name: Build, run 12,000+ deterministic tests, and run core release benchmark
         run: ./scripts/build-and-test.sh
-      - name: Verify repository provenance and zero dependencies
+      - name: Package and verify minimal WheelSee.app bundle
+        run: ./scripts/package-app.sh
+      - name: Verify zero third-party runtime dependencies and provenance hygiene
         run: |
           git diff --check
           ! grep -Eq '\.package\s*\(' Package.swift
-          ! grep -RInE 'kMFCGEventFieldSenderID|CalmMouse|mac-mouse-fix|CGEventField\(rawValue:\s*87\)' Sources/ Tests/
+          ! grep -RInE 'kMFCGEventFieldSenderID|kWheelSeeCGEventFieldSenderID|CalmMouse|mac-mouse-fix|CGEventField\(rawValue:\s*87\)' Sources/ Tests/
+          ! grep -RInE 'kIOHIDSerialNumberKey|SerialNumber' Sources/

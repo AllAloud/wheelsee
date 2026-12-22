@@ -17,8 +17,12 @@ swift --version
 echo "== Debug build (warnings as errors) =="
 swift build -c debug -Xswiftc -warnings-as-errors
 
-echo "== Core deterministic tests =="
-swift test --enable-test-discovery
+echo "== Deterministic Core + macOS SPI unit tests =="
+swift test
 
 echo "== Release build (warnings as errors) =="
 swift build -c release -Xswiftc -warnings-as-errors
+
+echo "== Deterministic core classifier release benchmark (20,000 events) =="
+BIN_DIR="$(swift build -c release --show-bin-path)"
+"$BIN_DIR/wheelsee-bench" --iterations 20000
