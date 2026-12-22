@@ -34,3 +34,13 @@ Discovery covered GitHub repository/code/issue/PR searches including "accessibil
 ## Admission procedure
 
 Record source URL, SHA, file, author/copyright, exact license text, intended code/rationale, independent file-level/transitive provenance review, and acceptance decision. Mark adapted portions in implementation and update THIRD_PARTY_NOTICES.md. If lineage is ambiguous, write original code from independent public facts or exclude the technique. If restricted research ever becomes necessary, seek prior maintainer approval and isolate it from implementation agents; only reviewed behavior specifications and authorized black-box evidence may cross. No formal clean-room transfer is required for the currently proposed independent route.
+
+## Implementation provenance decision (2026-12-22, `implement-native-thumbwheel-zoom`)
+
+- **Decision**: Implement WheelSee 0.1.0 as **100% original MIT-licensed Swift and C code** with zero external runtime package dependencies.
+- **No upstream source code copied**: Neither LinearMouse, mouse-tweak, herdr-thumbwheel, LoLiMouse, Neru, nor OpenLogi source files were imported.
+- **Public factual constants cited**:
+  - Apple public CoreGraphics (`CGEvent`, `CGEventTap`, `CGEventPost`), IOKit (`IOHIDManager`, `IOHIDDevice`, `IORegistryEntryGetRegistryEntryID`), AppKit/SwiftUI, and ServiceManagement (`SMAppService.mainApp`) APIs.
+  - Apple WebKit `Tools/TestRunnerShared/spi/CoreGraphicsTestSPI.h` (`2b067ff578ade4f1c1278693ab92fa5e28ac9dd4`, Apple © 2016, BSD-2-Clause-style) cited solely for the integer constants: event type field `55`, `kCGSEventZoom = 28`, and `kCGSEventGesture = 29` (excluded).
+  - Dynamic `dlsym` probe of `CGEventCopyIOHIDEvent` and `IOHIDEventGetSenderID` isolated inside `Sources/CWheelSeeSPI/` with fail-open fallback.
+- **Excluded / quarantined techniques confirmed absent**: Zero use of `CGEventField(87)` / CalmMouse / Mac Mouse Fix techniques, zero use of OpenLogi zoom-fix implementation or referenced reverse-engineering notes, zero GPL/AGPL or unlicensed code.

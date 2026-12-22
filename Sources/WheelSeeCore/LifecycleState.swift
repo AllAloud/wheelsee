@@ -1,0 +1,261 @@
+import Foundation
+
+/// Read-only snapshot of macOS permissions required by WheelSee.
+public struct PermissionSnapshot: Sendable, Equatable {
+    public let accessibilityGranted: Bool
+    public let inputMonitoringGranted: Bool
+    /// Input Monitoring is only required if nonexclusive HID observation is active or requested.
+    public let inputMonitoringRequired: Bool
+
+    public init(
+        accessibilityGranted: Bool,
+        inputMonitoringGranted: Bool,
+        inputMonitoringRequired: Bool = false
+    ) {
+        self.accessibilityGranted = accessibilityGranted
+        self.inputMonitoringGranted = inputMonitoringGranted
+        self.inputMonitoringRequired = inputMonitoringRequired
+    }
+
+    public var isAuthorizedForActiveTap: Bool {
+        accessibilityGranted && (!inputMonitoringRequired || inputMonitoringGranted)
+    }
+}
+
+/// User-facing accessible lifecycle state of WheelSee.
+public enum OperationalState: Sendable, Equatable {
+    case disabled
+    case permissionRequired(PermissionSnapshot)
+    case awaitingCalibration
+    case active
+    case deviceUnavailable(String)
+    case routeUnqualified(String)
+    case error(String)
+
+    public var isActive: Bool {
+        if case .active = self { return true }
+        return false
+    }
+
+    public var statusTitle: String {
+        switch self {
+        case .disabled:
+            return "Disabled"
+        case .permissionRequired:
+            return "Permission Required"
+        case .awaitingCalibration:
+            return "Needs Calibration"
+        case .active:
+            return "Active"
+        case .deviceUnavailable:
+            return "Device Unavailable"
+        case .routeUnqualified:
+            return "Route Unavailable"
+        case .error:
+            return "Paused (Error)"
+        }
+    }
+
+    public var statusDescription: String {
+        switch self {
+        case .disabled:
+            return "WheelSee is turned off. Normal horizontal scrolling passes through unchanged."
+        case .permissionRequired(let perms):
+            if !perms.accessibilityGranted {
+                return "Grant Accessibility access in System Settings to enable WheelSee. Normal input is unaffected."
+            }
+            return "Grant Input Monitoring access in System Settings for raw mouse observation. Normal input is unaffected."
+        case .awaitingCalibration:
+            return "Select your mouse and complete calibration before enabling thumbwheel zoom."
+        case .active:
+            return "Selected thumbwheel controls native macOS Accessibility Zoom. All other input passes through unchanged."
+        case .deviceUnavailable(let detail):
+            return "Selected mouse unavailable: \(detail). Normal scrolling passes through unchanged."
+        case .routeUnqualified(let detail):
+            return "Native zoom route unavailable: \(detail). Normal scrolling passes through unchanged."
+        case .error(let detail):
+            return "WheelSee paused safely: \(detail). Normal scrolling passes through unchanged."
+        }
+    }
+}
+
+/// Reason why live attribution / calibration state was invalidated.
+public enum InvalidationReason: String, Sendable, Equatable {
+    case systemSleep
+    case systemWake
+    case deviceDisconnected
+    case driverOrTopologyChanged
+    case permissionRevoked
+    case tapDisabledRepeatedly
+    case nativeRouteFailed
+    case userDisabled
+    case userChangedDevice
+}
+
+/// Local-only persisted preferences (never includes serial numbers, telemetry, or credentials).
+public struct WheelSeePreferences: Codable, Sendable, Equatable {
+    public var isEnabled: Bool
+    public var direction: ZoomDirection
+    public var sensitivity: Double
+    public var launchAtLogin: Bool
+    public var selectedDeviceKey: String?
+    public var selectedDeviceDisplayName: String?
+
+    public init(
+        isEnabled: Bool = false,
+        direction: ZoomDirection = .normal,
+        sensitivity: Double = 1.0,
+        launchAtLogin: Bool = false,
+        selectedDeviceKey: String? = nil,
+        selectedDeviceDisplayName: String? = nil
+    ) {
+        self.isEnabled = isEnabled
+        self.direction = direction
+        self.sensitivity = DeltaNormalizer.clampSensitivity(sensitivity)
+        self.launchAtLogin = launchAtLogin
+        self.selectedDeviceKey = selectedDeviceKey
+        self.selectedDeviceDisplayName = selectedDeviceDisplayName
+    }
+}
+
+/// Bounded tap-recovery tracker so repeated OS tap disables fail open and disarm cleanly
+/// instead of spinning in a re-enable loop.
+public struct TapRecoveryPolicy: Sendable, Equatable {
+    public let maxAttemptsInWindow: Int
+    public let windowNs: UInt64
+    private var attemptTimestampsNs: [UInt64] = []
+
+    public init(maxAttemptsInWindow: Int = 5, windowNs: UInt64 = 10_000_000_000) {
+        self.maxAttemptsInWindow = max(1, maxAttemptsInWindow)
+        self.windowNs = windowNs
+    }
+
+    public mutating func reset() {
+        attemptTimestampsNs.removeAll(keepingCapacity: true)
+    }
+
+    /// Returns `true` if a safe bounded re-enable attempt is permitted, or `false` if the
+    /// retry budget is exhausted and the engine must disarm and surface an error state.
+    public mutating func recordDisableEvent(at timestampNs: UInt64) -> Bool {
+        let cutoff = timestampNs > windowNs ? (timestampNs - windowNs) : 0
+        attemptTimestampsNs.removeAll { $0 < cutoff }
+        attemptTimestampsNs.append(timestampNs)
+        return attemptTimestampsNs.count <= maxAttemptsInWindow
+    }
+}
+
+/// Pure calibration observation helper for determining whether a selected mouse
+/// supports direct sender identity or bounded nonexclusive HID correlation.
+public struct CalibrationAccumulator: Sendable, Equatable {
+    public let targetDevice: DeviceFingerprint
+    public private(set) var directSenderMatches: Int = 0
+    public private(set) var hidCorrelatedMatches: Int = 0
+    public private(set) var hidSameSignCount: Int = 0
+    public private(set) var hidOppositeSignCount: Int = 0
+    public private(set) var ambiguousEvents: Int = 0
+    public let correlationWindowNs: UInt64
+
+    public init(
+        targetDevice: DeviceFingerprint,
+        correlationWindowNs: UInt64 = 25_000_000
+    ) {
+        self.targetDevice = targetDevice
+        self.correlationWindowNs = correlationWindowNs
+    }
+
+    public mutating func observe(
+        scroll: ScrollEventSnapshot,
+        recentHIDSamples: [RawHIDWheelSample]
+    ) {
+        guard scroll.hasNonZeroHorizontalAxis,
+              !scroll.hasNonZeroVerticalOrTertiaryAxis,
+              !scroll.modifiers.hasBlockingModifier,
+              scroll.scrollPhase == 0,
+              scroll.momentumPhase == 0,
+              scroll.userData != WheelSeeEventConstants.originMarker,
+              scroll.eventTypeField55 != WheelSeeEventConstants.nativeZoomEventType,
+              scroll.eventTypeField55 != WheelSeeEventConstants.gestureEventType else {
+            return
+        }
+
+        if scroll.senderID != 0 {
+            if scroll.senderID == targetDevice.registryEntryID {
+                directSenderMatches += 1
+            } else {
+                ambiguousEvents += 1
+            }
+            return
+        }
+
+        // senderID == 0: check for clean, exclusive raw HID horizontal sample from targetDevice.
+        let otherDeviceActive = recentHIDSamples.contains { sample in
+            sample.registryEntryID != targetDevice.registryEntryID
+                && scroll.timestampNs >= sample.timestampNs
+                && (scroll.timestampNs - sample.timestampNs) <= (correlationWindowNs * 2)
+        }
+        if otherDeviceActive {
+            ambiguousEvents += 1
+            return
+        }
+
+        let targetHorizontal = recentHIDSamples.last { sample in
+            sample.registryEntryID == targetDevice.registryEntryID
+                && sample.axis == .horizontal
+                && sample.rawDelta != 0
+                && scroll.timestampNs >= sample.timestampNs
+                && (scroll.timestampNs - sample.timestampNs) <= correlationWindowNs
+        }
+        guard let sample = targetHorizontal,
+              let auth = DeltaNormalizer.authoritativeHorizontalDelta(from: scroll) else {
+            ambiguousEvents += 1
+            return
+        }
+
+        hidCorrelatedMatches += 1
+        let sameSign = (sample.rawDelta > 0 && auth.value > 0) || (sample.rawDelta < 0 && auth.value < 0)
+        if sameSign {
+            hidSameSignCount += 1
+        } else {
+            hidOppositeSignCount += 1
+        }
+    }
+
+    public func buildProposedCalibration(
+        nativeZoomVerified: Bool,
+        nowUptimeNs: UInt64,
+        minimumSamples: Int = 2
+    ) -> SelectedDeviceCalibration? {
+        if directSenderMatches >= minimumSamples {
+            return SelectedDeviceCalibration(
+                registryEntryID: targetDevice.registryEntryID,
+                localSelectionKey: targetDevice.localSelectionKey,
+                vendorID: targetDevice.vendorID,
+                productID: targetDevice.productID,
+                locationID: targetDevice.locationID,
+                displayName: targetDevice.displayName,
+                transport: targetDevice.transport,
+                attributionMode: .directSenderID,
+                hidToEventSign: 1,
+                nativeZoomVerified: nativeZoomVerified,
+                calibratedAtUptimeNs: nowUptimeNs
+            )
+        }
+        if hidCorrelatedMatches >= minimumSamples && ambiguousEvents == 0 {
+            let sign = hidSameSignCount >= hidOppositeSignCount ? 1 : -1
+            return SelectedDeviceCalibration(
+                registryEntryID: targetDevice.registryEntryID,
+                localSelectionKey: targetDevice.localSelectionKey,
+                vendorID: targetDevice.vendorID,
+                productID: targetDevice.productID,
+                locationID: targetDevice.locationID,
+                displayName: targetDevice.displayName,
+                transport: targetDevice.transport,
+                attributionMode: .boundedHIDCorrelation,
+                hidToEventSign: sign,
+                nativeZoomVerified: nativeZoomVerified,
+                calibratedAtUptimeNs: nowUptimeNs
+            )
+        }
+        return nil
+    }
+}

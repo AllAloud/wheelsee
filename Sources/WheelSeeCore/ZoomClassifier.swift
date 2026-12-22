@@ -1,0 +1,457 @@
+import Foundation
+
+/// Explicit audit/diagnostic reason why an event passed through untouched.
+public enum PassThroughReason: String, Sendable, Equatable {
+    case inactiveState
+    case missingCalibration
+    case nativeRouteUnverified
+    case selfGeneratedOriginMarker
+    case alreadyNativeZoomOrGestureEvent
+    case modifierKeyHeld
+    case trackpadOrMomentumPhase
+    case verticalOrMixedAxis
+    case zeroHorizontalDelta
+    case selectedDeviceNotConnected
+    case unselectedOrUnknownSender
+    case missingSenderWithoutQualifiedHID
+    case hidCorrelationNoMatch
+    case hidCorrelationAmbiguousConcurrentDevice
+    case hidCorrelationSignMismatch
+}
+
+/// Deterministic decision produced by `ZoomClassifierEngine.classify(_:)`.
+public enum ClassificationDecision: Sendable, Equatable {
+    case passThrough(PassThroughReason)
+    case emitNativeZoom(NormalizedZoomDelta)
+    case absorbSubUnitCarry
+}
+
+/// Counters for deterministic verification and qualification reporting (no personal input stored).
+public struct ClassificationCounters: Sendable, Equatable {
+    public var totalSeen: UInt64 = 0
+    public var emittedZoom: UInt64 = 0
+    public var absorbedSubUnitCarry: UInt64 = 0
+    public var passedThrough: UInt64 = 0
+    public var selfEventsIgnored: UInt64 = 0
+
+    public init() {}
+}
+
+/// Fixed-capacity circular buffer of recent raw HID wheel samples.
+/// Allocates once at initialization; O(1) insert and bounded scan with zero heap allocation
+/// in the hot event-tap path.
+public struct BoundedHIDRingBuffer: Sendable, Equatable {
+    public struct Entry: Sendable, Equatable {
+        public var sample: RawHIDWheelSample
+        public var consumed: Bool
+    }
+
+    private var storage: [Entry?]
+    private var writeIndex: Int = 0
+    private var count: Int = 0
+    public let capacity: Int
+
+    public init(capacity: Int = 32) {
+        let cap = max(4, capacity)
+        self.capacity = cap
+        self.storage = Array(repeating: nil, count: cap)
+    }
+
+    public mutating func clear() {
+        for i in 0..<capacity {
+            storage[i] = nil
+        }
+        writeIndex = 0
+        count = 0
+    }
+
+    public mutating func append(_ sample: RawHIDWheelSample) {
+        storage[writeIndex] = Entry(sample: sample, consumed: false)
+        writeIndex = (writeIndex + 1) % capacity
+        if count < capacity {
+            count += 1
+        }
+    }
+
+    /// Returns all currently stored samples in chronological order (used only off hot path
+    /// during calibration).
+    public func snapshotChronological() -> [RawHIDWheelSample] {
+        var result: [RawHIDWheelSample] = []
+        result.reserveCapacity(count)
+        let start = (writeIndex - count + capacity) % capacity
+        for offset in 0..<count {
+            let idx = (start + offset) % capacity
+            if let entry = storage[idx] {
+                result.append(entry.sample)
+            }
+        }
+        return result
+    }
+
+    /// Checks whether ANY other device produced HID wheel activity within the silence window.
+    public func hasConcurrentOtherDeviceActivity(
+        excluding targetRegistryID: UInt64,
+        at eventTimestampNs: UInt64,
+        silenceWindowNs: UInt64
+    ) -> Bool {
+        for i in 0..<capacity {
+            guard let entry = storage[i] else { continue }
+            if entry.sample.registryEntryID == targetRegistryID {
+                continue
+            }
+            let delta = eventTimestampNs >= entry.sample.timestampNs
+                ? (eventTimestampNs - entry.sample.timestampNs)
+                : (entry.sample.timestampNs - eventTimestampNs)
+            if delta <= silenceWindowNs {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Finds and marks consumed the most recent unconsumed horizontal raw HID sample
+    /// belonging strictly to `targetRegistryID` within `maxAgeNs`.
+    public mutating func consumeMatchingHorizontalSample(
+        targetRegistryID: UInt64,
+        at eventTimestampNs: UInt64,
+        maxAgeNs: UInt64
+    ) -> RawHIDWheelSample? {
+        var bestIndex: Int?
+        var bestTimestamp: UInt64 = 0
+
+        for i in 0..<capacity {
+            guard let entry = storage[i],
+                  !entry.consumed,
+                  entry.sample.registryEntryID == targetRegistryID,
+                  entry.sample.axis == .horizontal,
+                  entry.sample.rawDelta != 0,
+                  eventTimestampNs >= entry.sample.timestampNs,
+                  (eventTimestampNs - entry.sample.timestampNs) <= maxAgeNs else {
+                continue
+            }
+            if bestIndex == nil || entry.sample.timestampNs >= bestTimestamp {
+                bestIndex = i
+                bestTimestamp = entry.sample.timestampNs
+            }
+        }
+
+        guard let idx = bestIndex, var entry = storage[idx] else {
+            return nil
+        }
+        entry.consumed = true
+        storage[idx] = entry
+        return entry.sample
+    }
+}
+
+/// Pure, deterministic, allocation-free classification and fail-open state machine.
+public struct ZoomClassifierEngine: Sendable, Equatable {
+    public static let defaultHIDCorrelationWindowNs: UInt64 = 25_000_000 // 25 ms
+    public static let defaultOtherDeviceSilenceWindowNs: UInt64 = 50_000_000 // 50 ms
+
+    public private(set) var operationalState: OperationalState
+    public private(set) var permissions: PermissionSnapshot
+    public private(set) var preferences: WheelSeePreferences
+    public private(set) var connectedDevices: [UInt64: DeviceFingerprint]
+    public private(set) var calibration: SelectedDeviceCalibration?
+    public private(set) var hidBuffer: BoundedHIDRingBuffer
+    public private(set) var normalizer: DeltaNormalizer
+    public private(set) var recoveryPolicy: TapRecoveryPolicy
+    public private(set) var counters: ClassificationCounters
+
+    public let hidCorrelationWindowNs: UInt64
+    public let otherDeviceSilenceWindowNs: UInt64
+
+    public init(
+        preferences: WheelSeePreferences = WheelSeePreferences(),
+        permissions: PermissionSnapshot = PermissionSnapshot(
+            accessibilityGranted: false,
+            inputMonitoringGranted: false
+        ),
+        hidCorrelationWindowNs: UInt64 = ZoomClassifierEngine.defaultHIDCorrelationWindowNs,
+        otherDeviceSilenceWindowNs: UInt64 = ZoomClassifierEngine.defaultOtherDeviceSilenceWindowNs
+    ) {
+        self.preferences = preferences
+        self.permissions = permissions
+        self.connectedDevices = [:]
+        self.calibration = nil
+        self.hidBuffer = BoundedHIDRingBuffer(capacity: 32)
+        self.normalizer = DeltaNormalizer()
+        self.recoveryPolicy = TapRecoveryPolicy()
+        self.counters = ClassificationCounters()
+        self.hidCorrelationWindowNs = hidCorrelationWindowNs
+        self.otherDeviceSilenceWindowNs = otherDeviceSilenceWindowNs
+        self.operationalState = .disabled
+        recomputeOperationalState()
+    }
+
+    public mutating func updatePreferences(_ updated: WheelSeePreferences) {
+        let wasEnabled = preferences.isEnabled
+        let deviceChanged = preferences.selectedDeviceKey != updated.selectedDeviceKey
+        preferences = WheelSeePreferences(
+            isEnabled: updated.isEnabled,
+            direction: updated.direction,
+            sensitivity: updated.sensitivity,
+            launchAtLogin: updated.launchAtLogin,
+            selectedDeviceKey: updated.selectedDeviceKey,
+            selectedDeviceDisplayName: updated.selectedDeviceDisplayName
+        )
+        if !updated.isEnabled && wasEnabled {
+            invalidate(reason: .userDisabled)
+        } else if deviceChanged {
+            invalidate(reason: .userChangedDevice)
+        } else {
+            normalizer.reset()
+            recomputeOperationalState()
+        }
+    }
+
+    public mutating func updatePermissions(_ updated: PermissionSnapshot) {
+        let hadAuth = permissions.isAuthorizedForActiveTap
+        permissions = updated
+        if hadAuth && !updated.isAuthorizedForActiveTap {
+            invalidate(reason: .permissionRevoked)
+        } else {
+            recomputeOperationalState()
+        }
+    }
+
+    public mutating func registerDevice(_ device: DeviceFingerprint) {
+        connectedDevices[device.registryEntryID] = device
+        recomputeOperationalState()
+    }
+
+    public mutating func unregisterDevice(registryEntryID: UInt64) {
+        connectedDevices.removeValue(forKey: registryEntryID)
+        if calibration?.registryEntryID == registryEntryID {
+            invalidate(reason: .deviceDisconnected)
+        } else {
+            recomputeOperationalState()
+        }
+    }
+
+    public mutating func applyCalibration(_ newCalibration: SelectedDeviceCalibration) {
+        guard connectedDevices[newCalibration.registryEntryID] != nil else {
+            calibration = nil
+            normalizer.reset()
+            operationalState = .deviceUnavailable(newCalibration.displayName)
+            return
+        }
+        calibration = newCalibration
+        preferences.selectedDeviceKey = newCalibration.localSelectionKey
+        preferences.selectedDeviceDisplayName = newCalibration.displayName
+        normalizer.reset()
+        hidBuffer.clear()
+        recoveryPolicy.reset()
+        recomputeOperationalState()
+    }
+
+    public mutating func invalidate(reason: InvalidationReason) {
+        normalizer.reset()
+        hidBuffer.clear()
+
+        switch reason {
+        case .userDisabled:
+            preferences.isEnabled = false
+            operationalState = .disabled
+        case .userChangedDevice:
+            calibration = nil
+            recomputeOperationalState()
+        case .deviceDisconnected:
+            let name = calibration?.displayName ?? preferences.selectedDeviceDisplayName ?? "Selected mouse"
+            calibration = nil
+            operationalState = preferences.isEnabled ? .deviceUnavailable(name) : .disabled
+        case .systemSleep, .systemWake, .driverOrTopologyChanged:
+            // Invalidate live registry identity on topology/sleep/driver transitions so stale
+            // IDs are never trusted blindly.
+            calibration = nil
+            recomputeOperationalState()
+        case .permissionRevoked:
+            operationalState = .permissionRequired(permissions)
+        case .tapDisabledRepeatedly:
+            preferences.isEnabled = false
+            operationalState = .error("Event tap disabled repeatedly by macOS; paused safely")
+        case .nativeRouteFailed:
+            preferences.isEnabled = false
+            if let existing = calibration {
+                calibration = SelectedDeviceCalibration(
+                    registryEntryID: existing.registryEntryID,
+                    localSelectionKey: existing.localSelectionKey,
+                    vendorID: existing.vendorID,
+                    productID: existing.productID,
+                    locationID: existing.locationID,
+                    displayName: existing.displayName,
+                    transport: existing.transport,
+                    attributionMode: existing.attributionMode,
+                    hidToEventSign: existing.hidToEventSign,
+                    nativeZoomVerified: false,
+                    calibratedAtUptimeNs: existing.calibratedAtUptimeNs
+                )
+            }
+            operationalState = .routeUnqualified("Native zoom event construction or handoff failed")
+        }
+    }
+
+    /// Records a tap-disable event from macOS. Returns `true` if re-enabling is permitted,
+    /// or `false` if the engine disarmed cleanly.
+    public mutating func handleTapDisabled(at timestampNs: UInt64) -> Bool {
+        normalizer.reset()
+        hidBuffer.clear()
+        guard permissions.isAuthorizedForActiveTap else {
+            invalidate(reason: .permissionRevoked)
+            return false
+        }
+        if recoveryPolicy.recordDisableEvent(at: timestampNs) {
+            return true
+        }
+        invalidate(reason: .tapDisabledRepeatedly)
+        return false
+    }
+
+    public mutating func recordRawHIDSample(_ sample: RawHIDWheelSample) {
+        hidBuffer.append(sample)
+    }
+
+    public mutating func recomputeOperationalState() {
+        if !preferences.isEnabled {
+            operationalState = .disabled
+            return
+        }
+        if !permissions.isAuthorizedForActiveTap {
+            operationalState = .permissionRequired(permissions)
+            return
+        }
+        guard let cal = calibration else {
+            operationalState = .awaitingCalibration
+            return
+        }
+        guard cal.nativeZoomVerified else {
+            operationalState = .routeUnqualified("Attended native zoom verification required")
+            return
+        }
+        guard connectedDevices[cal.registryEntryID] != nil else {
+            operationalState = .deviceUnavailable(cal.displayName)
+            return
+        }
+        operationalState = .active
+    }
+
+    /// Hot-path deterministic event classifier.
+    /// Guarantees fail-open behavior on any uncertainty, non-target axis, modifier,
+    /// trackpad phase/momentum, self-generated event, or unverified state.
+    public mutating func classify(_ snapshot: ScrollEventSnapshot) -> ClassificationDecision {
+        counters.totalSeen &+= 1
+
+        // 1. Never recursively process WheelSee's own marked output or native zoom/gesture events.
+        if snapshot.userData == WheelSeeEventConstants.originMarker {
+            counters.selfEventsIgnored &+= 1
+            counters.passedThrough &+= 1
+            return .passThrough(.selfGeneratedOriginMarker)
+        }
+        if snapshot.eventTypeField55 == WheelSeeEventConstants.nativeZoomEventType
+            || snapshot.eventTypeField55 == WheelSeeEventConstants.gestureEventType {
+            counters.passedThrough &+= 1
+            return .passThrough(.alreadyNativeZoomOrGestureEvent)
+        }
+
+        // 2. Require explicit active operational state and verified calibration.
+        guard operationalState == .active else {
+            counters.passedThrough &+= 1
+            return .passThrough(.inactiveState)
+        }
+        guard let cal = calibration else {
+            counters.passedThrough &+= 1
+            return .passThrough(.missingCalibration)
+        }
+        guard cal.nativeZoomVerified else {
+            counters.passedThrough &+= 1
+            return .passThrough(.nativeRouteUnverified)
+        }
+        guard let liveDevice = connectedDevices[cal.registryEntryID],
+              !liveDevice.isBuiltInOrTrackpad else {
+            counters.passedThrough &+= 1
+            return .passThrough(.selectedDeviceNotConnected)
+        }
+
+        // 3. Hard input-isolation exclusions: modifiers, trackpad/momentum phases, vertical/mixed axes.
+        if snapshot.modifiers.hasBlockingModifier {
+            counters.passedThrough &+= 1
+            return .passThrough(.modifierKeyHeld)
+        }
+        if snapshot.scrollPhase != 0 || snapshot.momentumPhase != 0 {
+            counters.passedThrough &+= 1
+            return .passThrough(.trackpadOrMomentumPhase)
+        }
+        if snapshot.hasNonZeroVerticalOrTertiaryAxis {
+            counters.passedThrough &+= 1
+            return .passThrough(.verticalOrMixedAxis)
+        }
+        guard snapshot.hasNonZeroHorizontalAxis,
+              let authoritative = DeltaNormalizer.authoritativeHorizontalDelta(from: snapshot) else {
+            counters.passedThrough &+= 1
+            return .passThrough(.zeroHorizontalDelta)
+        }
+
+        // 4. Positive selected-device attribution (no name/PID/last-active heuristics).
+        switch cal.attributionMode {
+        case .directSenderID:
+            guard snapshot.senderID != 0, snapshot.senderID == cal.registryEntryID else {
+                counters.passedThrough &+= 1
+                return .passThrough(.unselectedOrUnknownSender)
+            }
+
+        case .boundedHIDCorrelation:
+            if snapshot.senderID != 0 {
+                // If an event DOES carry a positive senderID, it MUST match our selected device.
+                guard snapshot.senderID == cal.registryEntryID else {
+                    counters.passedThrough &+= 1
+                    return .passThrough(.unselectedOrUnknownSender)
+                }
+            } else {
+                // Fail open if any other device had concurrent HID wheel activity.
+                if hidBuffer.hasConcurrentOtherDeviceActivity(
+                    excluding: cal.registryEntryID,
+                    at: snapshot.timestampNs,
+                    silenceWindowNs: otherDeviceSilenceWindowNs
+                ) {
+                    counters.passedThrough &+= 1
+                    return .passThrough(.hidCorrelationAmbiguousConcurrentDevice)
+                }
+
+                guard let hidSample = hidBuffer.consumeMatchingHorizontalSample(
+                    targetRegistryID: cal.registryEntryID,
+                    at: snapshot.timestampNs,
+                    maxAgeNs: hidCorrelationWindowNs
+                ) else {
+                    counters.passedThrough &+= 1
+                    return .passThrough(.hidCorrelationNoMatch)
+                }
+
+                // Verify sign compatibility against calibrated hidToEventSign.
+                let expectedEventPositive = (hidSample.rawDelta > 0) == (cal.hidToEventSign > 0)
+                let actualEventPositive = authoritative.value > 0
+                if expectedEventPositive != actualEventPositive {
+                    counters.passedThrough &+= 1
+                    return .passThrough(.hidCorrelationSignMismatch)
+                }
+            }
+        }
+
+        // 5. Normalize single authoritative displacement unit.
+        switch normalizer.normalize(
+            snapshot: snapshot,
+            direction: preferences.direction,
+            sensitivity: preferences.sensitivity
+        ) {
+        case .emit(let normalized):
+            counters.emittedZoom &+= 1
+            return .emitNativeZoom(normalized)
+        case .absorbSubUnitCarry:
+            counters.absorbedSubUnitCarry &+= 1
+            return .absorbSubUnitCarry
+        case .zeroInput:
+            counters.passedThrough &+= 1
+            return .passThrough(.zeroHorizontalDelta)
+        }
+    }
+}

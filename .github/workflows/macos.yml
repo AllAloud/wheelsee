@@ -1,0 +1,24 @@
+name: macOS build and test
+
+on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-build-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run deterministic tests
+        run: ./scripts/build-and-test.sh
+      - name: Verify repository provenance and zero dependencies
+        run: |
+          git diff --check
+          ! grep -Eq '\.package\s*\(' Package.swift
+          ! grep -RInE 'kMFCGEventFieldSenderID|CalmMouse|mac-mouse-fix|CGEventField\(rawValue:\s*87\)' Sources/ Tests/
