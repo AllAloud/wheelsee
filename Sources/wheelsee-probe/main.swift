@@ -85,20 +85,19 @@ private func runListen(seconds: Int) {
     print("Press Ctrl-C at any time to stop immediately.")
     print("")
 
-    let deviceLock = UnfairLock()
-    var deviceNames: [UInt64: String] = [:]
+    let deviceNames = LockedBox<[UInt64: String]>([:])
 
     let hid = HIDDeviceMonitor(
         onDevicesChanged: { devices in
-            deviceLock.withLock {
-                deviceNames.removeAll()
+            deviceNames.withLock { names in
+                names.removeAll()
                 for d in devices {
-                    deviceNames[d.registryEntryID] = d.displayName
+                    names[d.registryEntryID] = d.displayName
                 }
             }
         },
         onRawSample: { sample in
-            let name = deviceLock.withLock { deviceNames[sample.registryEntryID] ?? "unknown" }
+            let name = deviceNames.withLock { $0[sample.registryEntryID] ?? "unknown" }
             print(String(
                 format: "[HID  t=%llu] regID=0x%llX (%@) axis=%@ rawDelta=%lld",
                 sample.timestampNs / 1_000_000,
@@ -117,8 +116,8 @@ private func runListen(seconds: Int) {
         mode: .listenOnly,
         classifyHandler: { _ in .passThrough(.inactiveState) },
         diagnosticObserver: { snap in
-            let devName = deviceLock.withLock {
-                snap.senderID != 0 ? (deviceNames[snap.senderID] ?? "unmapped") : "none(stripped)"
+            let devName = deviceNames.withLock { names in
+                snap.senderID != 0 ? (names[snap.senderID] ?? "unmapped") : "none(stripped)"
             }
             print(String(
                 format: "[TAP  t=%llu] f55=%lld sender=0x%llX(%@) pid=%d cont=%@ phase=(%lld,%lld) mod=0x%llX line=(%lld,%lld) pt=(%lld,%lld) fix=(%.3f,%.3f)",

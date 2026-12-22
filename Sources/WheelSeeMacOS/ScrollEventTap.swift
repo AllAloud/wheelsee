@@ -82,7 +82,7 @@ public final class ScrollEventTap: @unchecked Sendable {
         if already { return true }
 
         let ready = DispatchSemaphore(value: 0)
-        var created = false
+        let created = LockedBox(false)
 
         let thread = Thread { [weak self] in
             guard let self else {
@@ -103,12 +103,18 @@ public final class ScrollEventTap: @unchecked Sendable {
                 userInfo: userInfo
             ) else {
                 self.lock.withLock { self.running = false }
-                created = false
+                created.set(false)
                 ready.signal()
                 return
             }
 
-            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+            guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
+                CFMachPortInvalidate(port)
+                self.lock.withLock { self.running = false }
+                created.set(false)
+                ready.signal()
+                return
+            }
             let rl = CFRunLoopGetCurrent()
             CFRunLoopAddSource(rl, source, .commonModes)
             CGEvent.tapEnable(tap: port, enable: true)
@@ -119,14 +125,12 @@ public final class ScrollEventTap: @unchecked Sendable {
                 self.runLoopSource = source
             }
 
-            created = true
+            created.set(true)
             ready.signal()
             CFRunLoopRun()
 
             CGEvent.tapEnable(tap: port, enable: false)
-            if let source {
-                CFRunLoopRemoveSource(rl, source, .commonModes)
-            }
+            CFRunLoopRemoveSource(rl, source, .commonModes)
             CFMachPortInvalidate(port)
 
             self.lock.withLock {
@@ -143,7 +147,7 @@ public final class ScrollEventTap: @unchecked Sendable {
         }
         thread.start()
         _ = ready.wait(timeout: .now() + 2.0)
-        return created
+        return created.get()
     }
 
     public func stop() {

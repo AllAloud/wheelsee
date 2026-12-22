@@ -22,3 +22,28 @@ public final class UnfairLock: @unchecked Sendable {
         return try body()
     }
 }
+
+/// Thread-safe value container backed by `UnfairLock` for strict Sendable compliance.
+public final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = UnfairLock()
+    private var value: Value
+
+    public init(_ initialValue: Value) {
+        self.value = initialValue
+    }
+
+    @inline(__always)
+    public func get() -> Value {
+        lock.withLock { value }
+    }
+
+    @inline(__always)
+    public func set(_ newValue: Value) {
+        lock.withLock { value = newValue }
+    }
+
+    @inline(__always)
+    public func withLock<T>(_ body: (inout Value) throws -> T) rethrows -> T {
+        try lock.withLock { try body(&value) }
+    }
+}

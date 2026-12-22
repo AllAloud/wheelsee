@@ -4,14 +4,21 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
+SKIP_OPENSPEC=0
+if [[ "${1:-}" == "--no-openspec" ]]; then
+    SKIP_OPENSPEC=1
+fi
+
 echo "== git diff --check =="
 git diff --check
 
-echo "== OpenSpec strict validation =="
-if command -v openspec >/dev/null 2>&1; then
-    openspec validate --all --strict --no-interactive
-else
-    npx --yes @fission-ai/openspec@1.13.0 validate --all --strict --no-interactive
+if [[ "$SKIP_OPENSPEC" -eq 0 ]]; then
+    echo "== OpenSpec strict validation =="
+    if command -v openspec >/dev/null 2>&1; then
+        openspec validate --all --strict --no-interactive
+    else
+        npx --yes @fission-ai/openspec@1.13.0 validate --all --strict --no-interactive
+    fi
 fi
 
 echo "== Verify zero third-party runtime dependencies in Package.swift =="

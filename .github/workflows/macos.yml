@@ -4,13 +4,24 @@ on:
   push:
     branches: [main, 'feat/**']
   pull_request:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Hosted macOS runner label'
+        required: false
+        default: 'macos-26'
+        type: choice
+        options:
+          - macos-26
+          - macos-15-intel
+          - macos-15
 
 permissions:
   contents: read
 
 jobs:
   macos-build-test-package:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -20,8 +31,4 @@ jobs:
       - name: Package and verify minimal WheelSee.app bundle
         run: ./scripts/package-app.sh
       - name: Verify zero third-party runtime dependencies and provenance hygiene
-        run: |
-          git diff --check
-          ! grep -Eq '\.package\s*\(' Package.swift
-          ! grep -RInE 'kMFCGEventFieldSenderID|kWheelSeeCGEventFieldSenderID|CalmMouse|mac-mouse-fix|CGEventField\(rawValue:\s*87\)' Sources/ Tests/
-          ! grep -RInE 'kIOHIDSerialNumberKey|SerialNumber' Sources/
+        run: ./scripts/verify-repo.sh --no-openspec

@@ -5,7 +5,7 @@ import WheelSeeMacOS
 
 @main
 struct WheelSeeApp: App {
-    @StateObject private var controller = WheelSeeController()
+    @StateObject private var controller = WheelSeeController(autoStart: true)
 
     var body: some Scene {
         MenuBarExtra {
@@ -25,7 +25,7 @@ struct WheelSeeApp: App {
 
         Window("WheelSee Calibration", id: "calibration") {
             CalibrationWindowView(controller: controller)
-                .frame(minWidth: 460, minHeight: 440)
+                .frame(minWidth: 460, minHeight: 460)
                 .onAppear {
                     controller.startServices()
                     NSApp.activate(ignoringOtherApps: true)

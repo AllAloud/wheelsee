@@ -17,6 +17,11 @@ public struct CalibrationProgress: Sendable, Equatable {
     public init() {}
 }
 
+private struct EngineStateBundle {
+    var engine: ZoomClassifierEngine
+    var calibrationAccumulator: CalibrationAccumulator?
+}
+
 /// Main-actor coordinator binding the pure `ZoomClassifierEngine` to the macOS adapters,
 /// accessible UI state, permission polling, attended calibration, and safe fail-open shutdown.
 @MainActor
@@ -33,9 +38,7 @@ public final class WheelSeeController: ObservableObject {
     @Published public private(set) var spiSelfCheckPassed: Bool
     @Published public private(set) var senderBridgeAvailable: Bool
 
-    private let engineLock = UnfairLock()
-    private var engine: ZoomClassifierEngine
-    private var calibrationAccumulator: CalibrationAccumulator?
+    private let engineStorage: LockedBox<EngineStateBundle>
     private let preferencesStore: PreferencesStore
     private let zoomAdapter: NativeZoomAdapter
     private let lifecycleMonitor = SystemLifecycleMonitor()
@@ -45,7 +48,8 @@ public final class WheelSeeController: ObservableObject {
 
     public init(
         preferencesStore: PreferencesStore = PreferencesStore(),
-        postLocation: NativeZoomPostLocation = .session
+        postLocation: NativeZoomPostLocation = .session,
+        autoStart: Bool = false
     ) {
         self.preferencesStore = preferencesStore
         self.zoomAdapter = NativeZoomAdapter(postLocation: postLocation)
@@ -54,28 +58,39 @@ public final class WheelSeeController: ObservableObject {
         // are established in the current session.
         var initialPrefs = loaded
         initialPrefs.isEnabled = false
+        initialPrefs.launchAtLogin = LoginItemController.isEnabled
         let perms = PermissionService.currentSnapshot(inputMonitoringRequired: false)
+        let initialEngine = ZoomClassifierEngine(preferences: initialPrefs, permissions: perms)
 
         self.preferences = initialPrefs
         self.permissions = perms
         self.spiSelfCheckPassed = NativeZoomAdapter.performInMemorySelfCheck()
         self.senderBridgeAvailable = ws_spi_sender_id_available()
-        self.engine = ZoomClassifierEngine(preferences: initialPrefs, permissions: perms)
-        self.operationalState = self.engine.operationalState
+        self.engineStorage = LockedBox(
+            EngineStateBundle(engine: initialEngine, calibrationAccumulator: nil)
+        )
+        self.operationalState = initialEngine.operationalState
+
+        if autoStart {
+            startServices()
+        }
     }
 
     public func startServices() {
         refreshPermissions()
 
         if hidMonitor == nil {
+            let storage = engineStorage
             let monitor = HIDDeviceMonitor(
                 onDevicesChanged: { [weak self] devices in
                     Task { @MainActor [weak self] in
                         self?.handleDevicesChanged(devices)
                     }
                 },
-                onRawSample: { [weak self] sample in
-                    self?.handleRawHIDSample(sample)
+                onRawSample: { sample in
+                    storage.withLock { bundle in
+                        bundle.engine.recordRawHIDSample(sample)
+                    }
                 }
             )
             _ = monitor.start()
@@ -111,9 +126,9 @@ public final class WheelSeeController: ObservableObject {
     public func disableImmediately() {
         scrollTap?.stop()
         scrollTap = nil
-        engineLock.withLock {
-            calibrationAccumulator = nil
-            engine.invalidate(reason: .userDisabled)
+        engineStorage.withLock { bundle in
+            bundle.calibrationAccumulator = nil
+            bundle.engine.invalidate(reason: .userDisabled)
         }
         syncPublishedState()
         preferencesStore.save(preferences)
@@ -127,8 +142,8 @@ public final class WheelSeeController: ObservableObject {
 
         refreshPermissions()
         guard spiSelfCheckPassed else {
-            engineLock.withLock {
-                engine.invalidate(reason: .nativeRouteFailed)
+            engineStorage.withLock { bundle in
+                bundle.engine.invalidate(reason: .nativeRouteFailed)
             }
             syncPublishedState()
             return
@@ -136,8 +151,8 @@ public final class WheelSeeController: ObservableObject {
 
         var updated = preferences
         updated.isEnabled = true
-        engineLock.withLock {
-            engine.updatePreferences(updated)
+        engineStorage.withLock { bundle in
+            bundle.engine.updatePreferences(updated)
         }
         syncPublishedState()
 
@@ -150,8 +165,8 @@ public final class WheelSeeController: ObservableObject {
     public func setDirection(_ direction: ZoomDirection) {
         var updated = preferences
         updated.direction = direction
-        engineLock.withLock {
-            engine.updatePreferences(updated)
+        engineStorage.withLock { bundle in
+            bundle.engine.updatePreferences(updated)
         }
         syncPublishedState()
         preferencesStore.save(preferences)
@@ -160,8 +175,8 @@ public final class WheelSeeController: ObservableObject {
     public func setSensitivity(_ sensitivity: Double) {
         var updated = preferences
         updated.sensitivity = DeltaNormalizer.clampSensitivity(sensitivity)
-        engineLock.withLock {
-            engine.updatePreferences(updated)
+        engineStorage.withLock { bundle in
+            bundle.engine.updatePreferences(updated)
         }
         syncPublishedState()
         preferencesStore.save(preferences)
@@ -172,9 +187,9 @@ public final class WheelSeeController: ObservableObject {
             try LoginItemController.setEnabled(enabled)
             lastLoginItemError = nil
             var updated = preferences
-            updated.launchAtLogin = enabled
-            engineLock.withLock {
-                engine.updatePreferences(updated)
+            updated.launchAtLogin = LoginItemController.isEnabled
+            engineStorage.withLock { bundle in
+                bundle.engine.updatePreferences(updated)
             }
             syncPublishedState()
             preferencesStore.save(preferences)
@@ -190,9 +205,9 @@ public final class WheelSeeController: ObservableObject {
         updated.isEnabled = false
         scrollTap?.stop()
         scrollTap = nil
-        engineLock.withLock {
-            calibrationAccumulator = nil
-            engine.updatePreferences(updated)
+        engineStorage.withLock { bundle in
+            bundle.calibrationAccumulator = nil
+            bundle.engine.updatePreferences(updated)
         }
         calibrationProgress = CalibrationProgress()
         calibrationProgress.targetDevice = device
@@ -214,11 +229,11 @@ public final class WheelSeeController: ObservableObject {
         scrollTap?.stop()
         scrollTap = nil
 
-        engineLock.withLock {
-            var prefs = engine.preferences
+        engineStorage.withLock { bundle in
+            var prefs = bundle.engine.preferences
             prefs.isEnabled = false
-            engine.updatePreferences(prefs)
-            calibrationAccumulator = CalibrationAccumulator(targetDevice: device)
+            bundle.engine.updatePreferences(prefs)
+            bundle.calibrationAccumulator = CalibrationAccumulator(targetDevice: device)
         }
 
         calibrationProgress = CalibrationProgress()
@@ -231,8 +246,8 @@ public final class WheelSeeController: ObservableObject {
     }
 
     public func cancelCalibration() {
-        engineLock.withLock {
-            calibrationAccumulator = nil
+        engineStorage.withLock { bundle in
+            bundle.calibrationAccumulator = nil
         }
         if !operationalState.isActive {
             scrollTap?.stop()
@@ -269,8 +284,8 @@ public final class WheelSeeController: ObservableObject {
     /// real visible native macOS screen magnification.
     @discardableResult
     public func confirmCalibrationAndEnable(enableImmediately: Bool = true) -> Bool {
-        let proposed: SelectedDeviceCalibration? = engineLock.withLock {
-            guard let acc = calibrationAccumulator else { return nil }
+        let proposed: SelectedDeviceCalibration? = engineStorage.withLock { bundle in
+            guard let acc = bundle.calibrationAccumulator else { return nil }
             return acc.buildProposedCalibration(
                 nativeZoomVerified: true,
                 nowUptimeNs: DispatchTime.now().uptimeNanoseconds,
@@ -286,20 +301,22 @@ public final class WheelSeeController: ObservableObject {
         scrollTap?.stop()
         scrollTap = nil
 
-        engineLock.withLock {
-            calibrationAccumulator = nil
-            engine.applyCalibration(cal)
+        engineStorage.withLock { bundle in
+            bundle.calibrationAccumulator = nil
+            bundle.engine.applyCalibration(cal)
             if enableImmediately {
-                var prefs = engine.preferences
+                var prefs = bundle.engine.preferences
                 prefs.isEnabled = true
-                engine.updatePreferences(prefs)
+                bundle.engine.updatePreferences(prefs)
             }
         }
 
         calibrationProgress.isCapturing = false
         calibrationProgress.nativeZoomUserConfirmed = true
         calibrationProgress.statusMessage = "Calibrated \(cal.displayName) via \(cal.attributionMode.rawValue)."
-        syncPublishedState()
+
+        // Re-check permissions immediately so Input Monitoring is enforced if boundedHIDCorrelation was selected.
+        refreshPermissions()
 
         if operationalState.isActive {
             ensureScrollTapRunning(mode: .active)
@@ -309,12 +326,12 @@ public final class WheelSeeController: ObservableObject {
     }
 
     public func refreshPermissions() {
-        let requiresIM: Bool = engineLock.withLock {
-            engine.calibration?.attributionMode == .boundedHIDCorrelation
+        let requiresIM: Bool = engineStorage.withLock { bundle in
+            bundle.engine.calibration?.attributionMode == .boundedHIDCorrelation
         }
         let perms = PermissionService.currentSnapshot(inputMonitoringRequired: requiresIM)
-        engineLock.withLock {
-            engine.updatePermissions(perms)
+        engineStorage.withLock { bundle in
+            bundle.engine.updatePermissions(perms)
         }
         if !perms.isAuthorizedForActiveTap && !calibrationProgress.isCapturing {
             scrollTap?.stop()
@@ -327,34 +344,52 @@ public final class WheelSeeController: ObservableObject {
 
     private func ensureScrollTapRunning(mode: ScrollEventTap.Mode) {
         scrollTap?.stop()
+        let storage = engineStorage
         let tap = ScrollEventTap(
             mode: mode,
             zoomAdapter: zoomAdapter,
-            classifyHandler: { [weak self] snapshot in
-                guard let self else { return .passThrough(.inactiveState) }
-                return self.engineLock.withLock {
-                    self.engine.classify(snapshot)
+            classifyHandler: { snapshot in
+                storage.withLock { bundle in
+                    bundle.engine.classify(snapshot)
                 }
             },
             diagnosticObserver: { [weak self] snapshot in
-                self?.observeForCalibrationIfActive(snapshot)
+                let updatedCounts: (direct: Int, hid: Int, ambiguous: Int)? = storage.withLock { bundle in
+                    guard var acc = bundle.calibrationAccumulator else { return nil }
+                    let recent = bundle.engine.hidBuffer.snapshotChronological()
+                    acc.observe(scroll: snapshot, recentHIDSamples: recent)
+                    bundle.calibrationAccumulator = acc
+                    return (acc.directSenderMatches, acc.hidCorrelatedMatches, acc.ambiguousEvents)
+                }
+                if let updatedCounts {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.calibrationProgress.directSenderMatches = updatedCounts.direct
+                        self.calibrationProgress.hidCorrelatedMatches = updatedCounts.hid
+                        self.calibrationProgress.ambiguousEvents = updatedCounts.ambiguous
+                        if updatedCounts.direct >= 2 {
+                            self.calibrationProgress.statusMessage = "Direct sender identity confirmed (\(updatedCounts.direct) events). Test native zoom next."
+                        } else if updatedCounts.hid >= 2 && updatedCounts.ambiguous == 0 {
+                            self.calibrationProgress.statusMessage = "Bounded HID correlation confirmed (\(updatedCounts.hid) events). Test native zoom next."
+                        }
+                    }
+                }
             },
             tapDisabledHandler: { [weak self] timestampNs in
-                guard let self else { return false }
-                let allow = self.engineLock.withLock {
-                    self.engine.handleTapDisabled(at: timestampNs)
+                let allow = storage.withLock { bundle in
+                    bundle.engine.handleTapDisabled(at: timestampNs)
                 }
                 if !allow {
                     Task { @MainActor [weak self] in
+                        self?.scrollTap = nil
                         self?.syncPublishedState()
                     }
                 }
                 return allow
             },
             emitFailureHandler: { [weak self] _ in
-                guard let self else { return }
-                self.engineLock.withLock {
-                    self.engine.invalidate(reason: .nativeRouteFailed)
+                storage.withLock { bundle in
+                    bundle.engine.invalidate(reason: .nativeRouteFailed)
                 }
                 Task { @MainActor [weak self] in
                     self?.scrollTap?.stop()
@@ -366,51 +401,22 @@ public final class WheelSeeController: ObservableObject {
         if tap.start() {
             self.scrollTap = tap
         } else {
-            engineLock.withLock {
-                engine.invalidate(reason: .permissionRevoked)
+            engineStorage.withLock { bundle in
+                bundle.engine.invalidate(reason: .permissionRevoked)
             }
             syncPublishedState()
         }
     }
 
-    private nonisolated func handleRawHIDSample(_ sample: RawHIDWheelSample) {
-        engineLock.withLock {
-            engine.recordRawHIDSample(sample)
-        }
-    }
-
-    private nonisolated func observeForCalibrationIfActive(_ snapshot: ScrollEventSnapshot) {
-        let updatedCounts: (direct: Int, hid: Int, ambiguous: Int)? = engineLock.withLock {
-            guard var acc = calibrationAccumulator else { return nil }
-            let recent = engine.hidBuffer.snapshotChronological()
-            acc.observe(scroll: snapshot, recentHIDSamples: recent)
-            calibrationAccumulator = acc
-            return (acc.directSenderMatches, acc.hidCorrelatedMatches, acc.ambiguousEvents)
-        }
-        if let updatedCounts {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.calibrationProgress.directSenderMatches = updatedCounts.direct
-                self.calibrationProgress.hidCorrelatedMatches = updatedCounts.hid
-                self.calibrationProgress.ambiguousEvents = updatedCounts.ambiguous
-                if updatedCounts.direct >= 2 {
-                    self.calibrationProgress.statusMessage = "Direct sender identity confirmed (\(updatedCounts.direct) events). Test native zoom next."
-                } else if updatedCounts.hid >= 2 && updatedCounts.ambiguous == 0 {
-                    self.calibrationProgress.statusMessage = "Bounded HID correlation confirmed (\(updatedCounts.hid) events). Test native zoom next."
-                }
-            }
-        }
-    }
-
     private func handleDevicesChanged(_ devices: [DeviceFingerprint]) {
         let newIDs = Set(devices.map(\.registryEntryID))
-        engineLock.withLock {
-            let existingIDs = Set(engine.connectedDevices.keys)
+        engineStorage.withLock { bundle in
+            let existingIDs = Set(bundle.engine.connectedDevices.keys)
             for removed in existingIDs.subtracting(newIDs) {
-                engine.unregisterDevice(registryEntryID: removed)
+                bundle.engine.unregisterDevice(registryEntryID: removed)
             }
             for dev in devices {
-                engine.registerDevice(dev)
+                bundle.engine.registerDevice(dev)
             }
         }
         connectedDevices = devices
@@ -424,9 +430,9 @@ public final class WheelSeeController: ObservableObject {
     private func handleInvalidation(_ reason: InvalidationReason) {
         scrollTap?.stop()
         scrollTap = nil
-        engineLock.withLock {
-            calibrationAccumulator = nil
-            engine.invalidate(reason: reason)
+        engineStorage.withLock { bundle in
+            bundle.calibrationAccumulator = nil
+            bundle.engine.invalidate(reason: reason)
         }
         syncPublishedState()
     }
@@ -440,13 +446,13 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func syncPublishedState() {
-        let snap = engineLock.withLock {
+        let snap = engineStorage.withLock { bundle in
             (
-                engine.operationalState,
-                engine.permissions,
-                engine.preferences,
-                engine.calibration,
-                engine.counters
+                bundle.engine.operationalState,
+                bundle.engine.permissions,
+                bundle.engine.preferences,
+                bundle.engine.calibration,
+                bundle.engine.counters
             )
         }
         operationalState = snap.0

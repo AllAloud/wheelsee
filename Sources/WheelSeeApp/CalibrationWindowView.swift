@@ -47,16 +47,39 @@ struct CalibrationWindowView: View {
                         Text(controller.permissions.accessibilityGranted ? "Granted" : "Required")
                             .foregroundStyle(controller.permissions.accessibilityGranted ? .green : .orange)
                     }
+                    .accessibilityElement(children: .combine)
+
                     if !controller.permissions.accessibilityGranted {
                         HStack {
                             Button("Request Permission") {
                                 _ = PermissionService.requestAccessibilityPermissionPrompt()
                                 controller.refreshPermissions()
                             }
+                            .accessibilityHint("Prompts macOS to register WheelSee in Accessibility settings.")
+
                             Button("Open Accessibility Settings") {
                                 PermissionService.openAccessibilitySettings()
                             }
+                            .accessibilityHint("Opens System Settings to Privacy and Security Accessibility.")
                         }
+                    }
+
+                    HStack {
+                        Text("Input Monitoring (only if driver strips sender ID):")
+                            .font(.caption)
+                        Spacer()
+                        Text(controller.permissions.inputMonitoringGranted ? "Granted" : "Optional")
+                            .font(.caption)
+                            .foregroundStyle(controller.permissions.inputMonitoringGranted ? .green : .secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+
+                    if !controller.permissions.inputMonitoringGranted {
+                        Button("Open Input Monitoring Settings") {
+                            PermissionService.openInputMonitoringSettings()
+                        }
+                        .font(.caption)
+                        .accessibilityHint("Opens System Settings to Privacy and Security Input Monitoring.")
                     }
 
                     HStack {
@@ -65,6 +88,7 @@ struct CalibrationWindowView: View {
                         Button("Open Zoom Settings") {
                             PermissionService.openAccessibilityZoomSettings()
                         }
+                        .accessibilityHint("Opens System Settings Accessibility Zoom without modifying your preferences.")
                     }
 
                     if let dev = targetDevice {
@@ -93,6 +117,7 @@ struct CalibrationWindowView: View {
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
+                    .accessibilityElement(children: .combine)
 
                     HStack {
                         Button(controller.calibrationProgress.isCapturing ? "Restart Listen" : "Start Listen-Only Capture") {
@@ -101,11 +126,13 @@ struct CalibrationWindowView: View {
                             }
                         }
                         .disabled(targetDevice == nil || !controller.permissions.accessibilityGranted)
+                        .accessibilityHint("Listens to scroll events without intercepting them to verify your selected mouse.")
 
                         if controller.calibrationProgress.isCapturing {
                             Button("Stop Listening") {
                                 controller.cancelCalibration()
                             }
+                            .accessibilityHint("Stops listen-only capture immediately.")
                         }
                     }
                 }
@@ -124,11 +151,13 @@ struct CalibrationWindowView: View {
                             controller.runAttendedZoomPulseTest(direction: 2)
                         }
                         .disabled(!attributionReady)
+                        .accessibilityHint("Sends a single modest native zoom-in event so you can visually verify magnification.")
 
                         Button("Send Restore Pulse (-2 px)") {
                             controller.runAttendedZoomPulseTest(direction: -2)
                         }
                         .disabled(!controller.calibrationProgress.nativeZoomTestSent)
+                        .accessibilityHint("Sends a matching zoom-out pulse to restore screen scale.")
                     }
                 }
                 .padding(6)
@@ -141,7 +170,10 @@ struct CalibrationWindowView: View {
                     controller.cancelCalibration()
                     dismiss()
                 }
+                .accessibilityHint("Cancels calibration and leaves all mouse scrolling untouched.")
+
                 Spacer()
+
                 Button("Confirm Magnification Worked & Enable") {
                     if controller.confirmCalibrationAndEnable(enableImmediately: true) {
                         dismiss()
@@ -149,6 +181,7 @@ struct CalibrationWindowView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!attributionReady || !controller.calibrationProgress.nativeZoomTestSent)
+                .accessibilityHint("Confirms you visually saw native screen zoom and enables WheelSee for the selected mouse.")
             }
         }
         .padding(18)

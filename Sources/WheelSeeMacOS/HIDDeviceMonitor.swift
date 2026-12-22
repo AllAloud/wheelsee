@@ -60,7 +60,7 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
         if alreadyRunning { return true }
 
         let ready = DispatchSemaphore(value: 0)
-        var startSucceeded = false
+        let startSucceeded = LockedBox(false)
 
         let worker = Thread { [weak self] in
             guard let self else {
@@ -92,7 +92,7 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
                 self.lock.withLock {
                     self.running = false
                 }
-                startSucceeded = false
+                startSucceeded.set(false)
                 ready.signal()
                 return
             }
@@ -109,7 +109,7 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
                 }
             }
 
-            startSucceeded = true
+            startSucceeded.set(true)
             ready.signal()
             CFRunLoopRun()
 
@@ -130,7 +130,7 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
         }
         worker.start()
         _ = ready.wait(timeout: .now() + 2.0)
-        return startSucceeded
+        return startSucceeded.get()
     }
 
     public func stop() {
