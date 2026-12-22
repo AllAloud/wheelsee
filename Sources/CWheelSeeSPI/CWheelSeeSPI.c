@@ -1,3 +1,9 @@
+/*
+ * CWheelSeeSPI.c
+ * Isolated, guarded native event bridge for WheelSee.
+ * MIT License — see LICENSE and THIRD_PARTY_NOTICES.md.
+ */
+
 #include "CWheelSeeSPI.h"
 
 #if defined(__APPLE__)
@@ -31,7 +37,7 @@ static void ws_resolve_sender_spi_once(void) {
 
 int64_t ws_cgevent_get_raw_event_type(CGEventRef _Nullable event) {
     if (event == NULL) {
-        return -1;
+        return -1LL;
     }
     return CGEventGetIntegerValueField(event, (CGEventField)WS_CGEVENT_FIELD_EVENT_TYPE);
 }
@@ -45,21 +51,88 @@ bool ws_cgevent_stamp_native_zoom_type(CGEventRef _Nullable event) {
     return verified == WS_CGS_EVENT_ZOOM;
 }
 
+CGEventRef _Nullable ws_cgevent_create_native_zoom(
+    CGEventSourceRef _Nullable source,
+    bool isContinuous,
+    int32_t primaryDelta,
+    double fixedPtDelta,
+    int64_t originMarker,
+    WSZoomConstructStatus * _Nullable outStatus
+) {
+    if (primaryDelta == 0 && fixedPtDelta == 0.0) {
+        if (outStatus != NULL) {
+            *outStatus = WSZoomConstructZeroDelta;
+        }
+        return NULL;
+    }
+
+    CGScrollEventUnit unit = isContinuous ? kCGScrollEventUnitPixel : kCGScrollEventUnitLine;
+    CGEventRef event = CGEventCreateScrollWheelEvent2(source, unit, 1, primaryDelta, 0, 0);
+    if (event == NULL) {
+        if (outStatus != NULL) {
+            *outStatus = WSZoomConstructNullEvent;
+        }
+        return NULL;
+    }
+
+    /* Zero modifiers; phaseless single-axis vertical scroll payload. */
+    CGEventSetFlags(event, (CGEventFlags)0);
+    CGEventSetIntegerValueField(event, kCGScrollWheelEventIsContinuous, isContinuous ? 1LL : 0LL);
+    CGEventSetIntegerValueField(event, kCGScrollWheelEventScrollPhase, 0LL);
+    CGEventSetIntegerValueField(event, kCGScrollWheelEventMomentumPhase, 0LL);
+    CGEventSetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2, 0LL);
+    CGEventSetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis2, 0LL);
+    CGEventSetDoubleValueField(event, kCGScrollWheelEventFixedPtDeltaAxis2, 0.0);
+    CGEventSetIntegerValueField(event, kCGScrollWheelEventDeltaAxis3, 0LL);
+    CGEventSetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis3, 0LL);
+    CGEventSetDoubleValueField(event, kCGScrollWheelEventFixedPtDeltaAxis3, 0.0);
+
+    if (isContinuous) {
+        CGEventSetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis1, (int64_t)primaryDelta);
+        CGEventSetDoubleValueField(event, kCGScrollWheelEventFixedPtDeltaAxis1, fixedPtDelta);
+    } else {
+        CGEventSetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1, (int64_t)primaryDelta);
+        CGEventSetDoubleValueField(event, kCGScrollWheelEventFixedPtDeltaAxis1, fixedPtDelta);
+    }
+
+    /* Mark origin before stamping so WheelSee's tap never re-processes its own events. */
+    CGEventSetIntegerValueField(event, kCGEventSourceUserData, originMarker);
+
+    /* Stamp native Zoom event type (28) via field 55 and verify readback. */
+    if (!ws_cgevent_stamp_native_zoom_type(event)) {
+        CFRelease(event);
+        if (outStatus != NULL) {
+            *outStatus = WSZoomConstructStampFailed;
+        }
+        return NULL;
+    }
+
+    if (outStatus != NULL) {
+        *outStatus = WSZoomConstructOK;
+    }
+    return event;
+}
+
 bool ws_spi_zoom_field_self_check(void) {
-    CGEventRef testEvent = CGEventCreateScrollWheelEvent2(
+    WSZoomConstructStatus status = WSZoomConstructNullEvent;
+    CGEventRef testEvent = ws_cgevent_create_native_zoom(
         NULL,
-        kCGScrollEventUnitPixel,
+        true,
         1,
-        0,
-        0,
-        0
+        1.0,
+        WS_ORIGIN_MARKER_MAGIC,
+        &status
     );
-    if (testEvent == NULL) {
+    if (testEvent == NULL || status != WSZoomConstructOK) {
+        if (testEvent != NULL) {
+            CFRelease(testEvent);
+        }
         return false;
     }
-    bool ok = ws_cgevent_stamp_native_zoom_type(testEvent);
+    int64_t marker = CGEventGetIntegerValueField(testEvent, kCGEventSourceUserData);
+    int64_t rawType = ws_cgevent_get_raw_event_type(testEvent);
     CFRelease(testEvent);
-    return ok;
+    return marker == WS_ORIGIN_MARKER_MAGIC && rawType == WS_CGS_EVENT_ZOOM;
 }
 
 bool ws_spi_sender_id_available(void) {
@@ -69,15 +142,15 @@ bool ws_spi_sender_id_available(void) {
 
 uint64_t ws_cgevent_copy_sender_id(CGEventRef _Nullable event) {
     if (event == NULL) {
-        return 0;
+        return 0ULL;
     }
     ws_resolve_sender_spi_once();
     if (!g_sender_spi_available || g_copy_iohid_event == NULL || g_get_sender_id == NULL) {
-        return 0;
+        return 0ULL;
     }
     CFTypeRef hidEvent = g_copy_iohid_event(event);
     if (hidEvent == NULL) {
-        return 0;
+        return 0ULL;
     }
     uint64_t senderID = g_get_sender_id(hidEvent);
     CFRelease(hidEvent);

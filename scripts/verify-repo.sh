@@ -20,9 +20,15 @@ if grep -Eq '\.package\s*\(' Package.swift; then
     exit 1
 fi
 
-echo "== Verify no quarantined/forbidden identifiers in Sources/ =="
-if grep -RInE 'kMFCGEventFieldSenderID|CalmMouse|mac-mouse-fix|CGEventField\(rawValue:\s*87\)' Sources/ Tests/ 2>/dev/null; then
+echo "== Verify no quarantined/forbidden identifiers in Sources/ or Tests/ =="
+if grep -RInE 'kMFCGEventFieldSenderID|kWheelSeeCGEventFieldSenderID|CalmMouse|mac-mouse-fix|CGEventField\(rawValue:\s*87\)' Sources/ Tests/ 2>/dev/null; then
     echo "ERROR: Forbidden/quarantined identifier found" >&2
+    exit 1
+fi
+
+echo "== Verify no serial-number reading in Sources/ =="
+if grep -RInE 'kIOHIDSerialNumberKey|SerialNumber' Sources/ 2>/dev/null; then
+    echo "ERROR: Hardware serial number access is prohibited in WheelSee" >&2
     exit 1
 fi
 

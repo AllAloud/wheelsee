@@ -1,3 +1,16 @@
+/*
+ * CWheelSeeSPI.h
+ * Isolated, guarded CoreGraphics / IOHID private constant and symbol bridge.
+ *
+ * Original WheelSee code is licensed under the MIT License.
+ *
+ * Factual integer constants WS_CGEVENT_FIELD_EVENT_TYPE (55),
+ * WS_CGS_EVENT_ZOOM (28), and WS_CGS_EVENT_GESTURE (29) are independently
+ * documented in Apple WebKit Tools/TestRunnerShared/spi/CoreGraphicsTestSPI.h
+ * (commit 2b067ff578ade4f1c1278693ab92fa5e28ac9dd4, Apple Inc., BSD-2-Clause-style).
+ * No upstream source code is copied. See THIRD_PARTY_NOTICES.md.
+ */
+
 #ifndef CWHEELSEE_SPI_H
 #define CWHEELSEE_SPI_H
 
@@ -8,17 +21,20 @@
 extern "C" {
 #endif
 
-// Independently documented integer constants referenced from Apple WebKit
-// Tools/TestRunnerShared/spi/CoreGraphicsTestSPI.h (commit 2b067ff578ade4f1c1278693ab92fa5e28ac9dd4,
-// Apple Inc., BSD-2-Clause-style license). No upstream code is copied here.
-// These are private platform values, not a public Apple API contract.
-static const uint32_t WS_CGEVENT_FIELD_EVENT_TYPE = 55;
-static const int64_t WS_CGS_EVENT_ZOOM = 28;
-static const int64_t WS_CGS_EVENT_GESTURE = 29;
+static const uint32_t WS_CGEVENT_FIELD_EVENT_TYPE = 55U;
+static const int64_t WS_CGS_EVENT_ZOOM = 28LL;
+static const int64_t WS_CGS_EVENT_GESTURE = 29LL;
 
-// Unique user-data origin tag stamped onto WheelSee-created events to prevent
-// recursive capture ("WSZM" + version 1).
-static const int64_t WS_ORIGIN_MARKER_MAGIC = 0x57535A4D00000001LL;
+/* Unique user-data origin tag ("WSEEZOOM") stamped on WheelSee-generated events. */
+static const int64_t WS_ORIGIN_MARKER_MAGIC = 0x575345455A4F4F4DLL;
+
+typedef enum {
+    WSZoomConstructOK = 0,
+    WSZoomConstructZeroDelta = 1,
+    WSZoomConstructNullEvent = 2,
+    WSZoomConstructStampFailed = 3,
+    WSZoomConstructUnsupportedPlatform = 4
+} WSZoomConstructStatus;
 
 #if defined(__APPLE__)
 #include <CoreGraphics/CoreGraphics.h>
@@ -29,21 +45,34 @@ int64_t ws_cgevent_get_raw_event_type(CGEventRef _Nullable event);
 
 /// Stamps native macOS Zoom event type (28) into private field 55 of `event`,
 /// then reads the field back to confirm the assignment took effect.
-/// Note: A `true` return value only confirms field mutation succeeded; it does
-/// NOT prove that macOS Accessibility Zoom visually magnified the screen.
+/// Note: `true` confirms field assignment only; it does NOT prove visual zoom.
 bool ws_cgevent_stamp_native_zoom_type(CGEventRef _Nullable event);
 
-/// Performs a side-effect-free in-memory self-check by creating a dummy scroll
-/// event, stamping type 28 via field 55, reading it back, and releasing the
-/// event without posting it.
+/// Constructs a fresh, phaseless, modifier-free vertical scroll CGEvent carrying
+/// the normalized displacement, marks `kCGEventSourceUserData` with `originMarker`,
+/// stamps native Zoom type (28) via field 55, and verifies field-55 readback.
+/// Returns NULL on any error so callers fail open without consuming source input.
+/// Caller owns the returned CGEventRef.
+CGEventRef _Nullable ws_cgevent_create_native_zoom(
+    CGEventSourceRef _Nullable source,
+    bool isContinuous,
+    int32_t primaryDelta,
+    double fixedPtDelta,
+    int64_t originMarker,
+    WSZoomConstructStatus * _Nullable outStatus
+);
+
+/// Performs a side-effect-free in-memory self-check: constructs a dummy native
+/// zoom event, verifies field 55 == 28 and origin marker, and releases it
+/// without posting.
 bool ws_spi_zoom_field_self_check(void);
 
 /// Dynamically probes availability of `CGEventCopyIOHIDEvent` and
 /// `IOHIDEventGetSenderID` via `dlsym`. Safe if either symbol is absent.
 bool ws_spi_sender_id_available(void);
 
-/// Reads the IORegistry sender ID associated with `event` using the dynamically
-/// resolved `CGEventCopyIOHIDEvent` and `IOHIDEventGetSenderID` symbols.
+/// Reads the IOKit sender registry ID associated with `event` using the
+/// dynamically resolved `CGEventCopyIOHIDEvent` + `IOHIDEventGetSenderID` bridge.
 /// Returns 0 if unavailable, NULL, or if the event has no hardware sender ID.
 uint64_t ws_cgevent_copy_sender_id(CGEventRef _Nullable event);
 
