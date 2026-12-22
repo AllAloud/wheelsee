@@ -28,11 +28,21 @@ struct WheelSeeApp: App {
                 .frame(minWidth: 460, minHeight: 460)
                 .onAppear {
                     controller.startServices()
+                    NSApp.setActivationPolicy(.regular)
                     if #available(macOS 14.0, *) {
                         NSApplication.shared.activate()
                     } else {
                         NSApplication.shared.activate(ignoringOtherApps: true)
                     }
+                    DispatchQueue.main.async {
+                        if let win = NSApp.windows.first(where: { $0.title == "WheelSee Calibration" }) {
+                            win.orderFrontRegardless()
+                            win.makeKeyAndOrderFront(nil)
+                        }
+                    }
+                }
+                .onDisappear {
+                    NSApp.setActivationPolicy(.accessory)
                 }
         }
         .windowResizability(.contentSize)

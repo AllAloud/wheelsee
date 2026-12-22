@@ -21,6 +21,8 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
     private var thread: Thread?
     private var runLoop: CFRunLoop?
     private var running = false
+    private var sessionToken: UInt64 = 0
+    private var stoppedSemaphore: DispatchSemaphore?
     private var devicesByRegistryID: [UInt64: DeviceFingerprint] = [:]
     private var registryIDByDevicePtr: [UnsafeRawPointer: UInt64] = [:]
 
@@ -52,24 +54,33 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
 
     @discardableResult
     public func start() -> Bool {
-        let alreadyRunning = lock.withLock { () -> Bool in
-            if running { return true }
+        let token: UInt64? = lock.withLock {
+            if running { return nil }
             running = true
-            return false
+            sessionToken &+= 1
+            return sessionToken
         }
-        if alreadyRunning { return true }
+        guard let myToken = token else { return true }
 
         let ready = DispatchSemaphore(value: 0)
+        let stopped = DispatchSemaphore(value: 0)
         let startSucceeded = LockedBox(false)
 
+        lock.withLock {
+            self.stoppedSemaphore = stopped
+        }
+
         let worker = Thread { [weak self] in
+            defer { stopped.signal() }
             guard let self else {
                 ready.signal()
                 return
             }
             guard let rl = CFRunLoopGetCurrent() else {
                 self.lock.withLock {
-                    self.running = false
+                    if self.sessionToken == myToken {
+                        self.running = false
+                    }
                 }
                 startSucceeded.set(false)
                 ready.signal()
@@ -96,17 +107,29 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
             let openResult = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
             if openResult != kIOReturnSuccess {
                 IOHIDManagerUnscheduleFromRunLoop(mgr, rl, CFRunLoopMode.defaultMode.rawValue)
+                // Fall back to read-only IORegistry enumeration so directSenderID works
+                // even without Input Monitoring permission.
+                let fallbackDevices = Self.enumerateConnectedPointingDevicesReadOnly()
                 self.lock.withLock {
-                    self.running = false
+                    if self.sessionToken == myToken {
+                        self.running = false
+                        self.devicesByRegistryID.removeAll()
+                        for dev in fallbackDevices {
+                            self.devicesByRegistryID[dev.registryEntryID] = dev
+                        }
+                    }
                 }
+                self.onDevicesChanged(fallbackDevices)
                 startSucceeded.set(false)
                 ready.signal()
                 return
             }
 
             self.lock.withLock {
-                self.manager = mgr
-                self.runLoop = rl
+                if self.sessionToken == myToken {
+                    self.manager = mgr
+                    self.runLoop = rl
+                }
             }
 
             // Snapshot already-connected devices immediately.
@@ -123,12 +146,14 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
             IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
             IOHIDManagerUnscheduleFromRunLoop(mgr, rl, CFRunLoopMode.defaultMode.rawValue)
             self.lock.withLock {
-                self.manager = nil
-                self.runLoop = nil
-                self.thread = nil
-                self.running = false
-                self.devicesByRegistryID.removeAll()
-                self.registryIDByDevicePtr.removeAll()
+                if self.sessionToken == myToken {
+                    self.manager = nil
+                    self.runLoop = nil
+                    self.thread = nil
+                    self.running = false
+                    self.devicesByRegistryID.removeAll()
+                    self.registryIDByDevicePtr.removeAll()
+                }
             }
         }
         worker.name = "org.allaloud.wheelsee.hid-monitor"
@@ -142,13 +167,124 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
     }
 
     public func stop() {
-        let rl: CFRunLoop? = lock.withLock {
+        let (rl, stopped): (CFRunLoop?, DispatchSemaphore?) = lock.withLock {
             running = false
-            return runLoop
+            return (runLoop, stoppedSemaphore)
         }
         if let rl {
             CFRunLoopStop(rl)
+            _ = stopped?.wait(timeout: .now() + 1.0)
         }
+    }
+
+    /// Read-only IORegistry pointing-device enumeration that requires neither
+    /// `IOHIDManagerOpen` nor Input Monitoring permission (never reads serial numbers).
+    public static func enumerateConnectedPointingDevicesReadOnly() -> [DeviceFingerprint] {
+        var iterator: io_iterator_t = IO_OBJECT_NULL
+        let kr = IOServiceGetMatchingServices(
+            kIOMainPortDefault,
+            IOServiceMatching("IOHIDDevice"),
+            &iterator
+        )
+        guard kr == KERN_SUCCESS, iterator != IO_OBJECT_NULL else {
+            return []
+        }
+        defer { IOObjectRelease(iterator) }
+
+        var results: [DeviceFingerprint] = []
+        while true {
+            let service = IOIteratorNext(iterator)
+            guard service != IO_OBJECT_NULL else { break }
+            defer { IOObjectRelease(service) }
+            if let fp = buildFingerprintFromService(service) {
+                results.append(fp)
+            }
+        }
+        return results.sorted { lhs, rhs in
+            if lhs.displayName != rhs.displayName {
+                return lhs.displayName < rhs.displayName
+            }
+            return lhs.registryEntryID < rhs.registryEntryID
+        }
+    }
+
+    private static func buildFingerprintFromService(_ service: io_service_t) -> DeviceFingerprint? {
+        var entryID: UInt64 = 0
+        guard IORegistryEntryGetRegistryEntryID(service, &entryID) == KERN_SUCCESS, entryID != 0 else {
+            return nil
+        }
+
+        let primaryPage = registryIntProperty(service, key: kIOHIDPrimaryUsagePageKey) ?? 0
+        let primaryUsage = registryIntProperty(service, key: kIOHIDPrimaryUsageKey) ?? 0
+        let isMouseOrPointer = (primaryPage == kHIDPage_GenericDesktop
+            && (primaryUsage == kHIDUsage_GD_Mouse || primaryUsage == kHIDUsage_GD_Pointer))
+            || registryHasMouseOrPointerUsagePair(service)
+        guard isMouseOrPointer else {
+            return nil
+        }
+
+        let vendorID = registryIntProperty(service, key: kIOHIDVendorIDKey) ?? 0
+        let productID = registryIntProperty(service, key: kIOHIDProductIDKey) ?? 0
+        let locationID = UInt32(truncatingIfNeeded: registryIntProperty(service, key: kIOHIDLocationIDKey) ?? 0)
+        let productName = registryStringProperty(service, key: kIOHIDProductKey) ?? ""
+        let manufacturer = registryStringProperty(service, key: kIOHIDManufacturerKey) ?? ""
+        let transportRaw = registryStringProperty(service, key: kIOHIDTransportKey) ?? ""
+        let builtInFlag = (registryIntProperty(service, key: kIOHIDBuiltInKey) ?? 0) != 0
+        let looksLikeTrackpad = productName.lowercased().contains("trackpad")
+        let senderRegistryIDs = collectEventServiceSenderIDs(for: service, rootEntryID: entryID)
+
+        return DeviceFingerprint(
+            registryEntryID: entryID,
+            senderRegistryIDs: senderRegistryIDs,
+            vendorID: vendorID,
+            productID: productID,
+            locationID: locationID,
+            productName: productName,
+            manufacturer: manufacturer,
+            transportRaw: transportRaw,
+            supportsHorizontalWheel: true,
+            isBuiltInOrTrackpad: builtInFlag || looksLikeTrackpad
+        )
+    }
+
+    private static func registryIntProperty(_ service: io_service_t, key: String) -> Int? {
+        guard let raw = IORegistryEntryCreateCFProperty(
+            service,
+            key as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() else { return nil }
+        return (raw as? NSNumber)?.intValue
+    }
+
+    private static func registryStringProperty(_ service: io_service_t, key: String) -> String? {
+        guard let raw = IORegistryEntryCreateCFProperty(
+            service,
+            key as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() else { return nil }
+        return raw as? String
+    }
+
+    private static func registryHasMouseOrPointerUsagePair(_ service: io_service_t) -> Bool {
+        guard let pairs = IORegistryEntryCreateCFProperty(
+            service,
+            kIOHIDDeviceUsagePairsKey as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() as? [[String: Any]] else {
+            return false
+        }
+        for pair in pairs {
+            let page = (pair[kIOHIDDeviceUsagePageKey as String] as? NSNumber)?.intValue ?? 0
+            let usage = (pair[kIOHIDDeviceUsageKey as String] as? NSNumber)?.intValue ?? 0
+            if page == kHIDPage_GenericDesktop
+                && (usage == kHIDUsage_GD_Mouse || usage == kHIDUsage_GD_Pointer) {
+                return true
+            }
+        }
+        return false
     }
 
     fileprivate func handleDeviceMatched(_ device: IOHIDDevice) {

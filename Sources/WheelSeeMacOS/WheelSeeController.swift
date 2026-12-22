@@ -375,6 +375,12 @@ public final class WheelSeeController: ObservableObject {
         if !previouslyHadIM && perms.inputMonitoringGranted, let existingHID = hidMonitor {
             existingHID.stop()
             _ = existingHID.start()
+            handleDevicesChanged(existingHID.currentDevices())
+        } else if connectedDevices.isEmpty {
+            let discovered = HIDDeviceMonitor.enumerateConnectedPointingDevicesReadOnly()
+            if !discovered.isEmpty {
+                handleDevicesChanged(discovered)
+            }
         }
         if !perms.isAuthorizedForActiveTap && !calibrationProgress.isCapturing {
             scrollTap?.stop()

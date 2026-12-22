@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import WheelSeeCore
 import WheelSeeMacOS
@@ -168,7 +169,19 @@ struct MenuBarContentView: View {
                 if let dev = selectedDevice {
                     controller.selectDevice(dev)
                 }
+                NSApp.setActivationPolicy(.regular)
+                if #available(macOS 14.0, *) {
+                    NSApplication.shared.activate()
+                } else {
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                }
                 openWindow(id: "calibration")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    if let win = NSApp.windows.first(where: { $0.title == "WheelSee Calibration" }) {
+                        win.orderFrontRegardless()
+                        win.makeKeyAndOrderFront(nil)
+                    }
+                }
             } label: {
                 Label("Calibrate Selected Mouse…", systemImage: "scope")
                     .frame(maxWidth: .infinity)

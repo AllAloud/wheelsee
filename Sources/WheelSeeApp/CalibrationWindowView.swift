@@ -155,20 +155,20 @@ struct CalibrationWindowView: View {
                     .pickerStyle(.segmented)
                     .accessibilityLabel("Native zoom event post destination")
 
-                    Text("Send one modest native zoom pulse (+2 px). Use the Restore button or Option+Command+8 / Control+scroll to return to 100%.")
+                    Text("Send one modest native zoom pulse (+20 px). Use the Restore button or Option+Command+8 / Control+scroll to return to 100%.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
                     HStack(spacing: 8) {
-                        Button("Send Zoom In Pulse (+2 px)") {
-                            controller.runAttendedZoomPulseTest(direction: 2)
+                        Button("Send Zoom In Pulse (+20 px)") {
+                            controller.runAttendedZoomPulseTest(direction: 20)
                         }
                         .disabled(!attributionReady)
                         .accessibilityHint("Sends a single modest native zoom-in event so you can visually verify magnification.")
 
-                        Button("Send Restore Pulse (-2 px)") {
-                            controller.runAttendedZoomPulseTest(direction: -2)
+                        Button("Send Restore Pulse (-20 px)") {
+                            controller.runAttendedZoomPulseTest(direction: -20)
                         }
                         .disabled(!controller.calibrationProgress.nativeZoomTestSent)
                         .accessibilityHint("Sends a matching zoom-out pulse to restore screen scale.")
