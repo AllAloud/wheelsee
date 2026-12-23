@@ -10,6 +10,23 @@ CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RESOURCES_DIR="$CONTENTS/Resources"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+RELEASE_VERSION="${WHEELSEE_VERSION:-$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$ROOT_DIR/Resources/Info.plist")}"
+BUILD_NUMBER="${WHEELSEE_BUILD_NUMBER:-$(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$ROOT_DIR/Resources/Info.plist")}"
+ARCH="$(uname -m)"
+
+if [[ ! "$RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    echo "ERROR: version must be a stable MAJOR.MINOR.PATCH (no v prefix)." >&2
+    exit 1
+fi
+if [[ ! "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: build number must be a positive integer." >&2
+    exit 1
+fi
+if [[ "$ARCH" != "arm64" && "$ARCH" != "x86_64" ]]; then
+    echo "ERROR: unsupported build architecture: $ARCH" >&2
+    exit 1
+fi
+
 
 echo "== Building release binaries (warnings as errors) =="
 swift build -c release -Xswiftc -warnings-as-errors
@@ -32,6 +49,17 @@ cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS/Info.plist"
 cp "$ROOT_DIR/LICENSE" "$RESOURCES_DIR/LICENSE"
 cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$RESOURCES_DIR/THIRD_PARTY_NOTICES.md"
 printf 'APPL????' > "$CONTENTS/PkgInfo"
+/usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString $RELEASE_VERSION" "$CONTENTS/Info.plist"
+/usr/libexec/PlistBuddy -c "Set CFBundleVersion $BUILD_NUMBER" "$CONTENTS/Info.plist"
+if [[ -f "$ROOT_DIR/assets/WheelSee.icns" ]]; then
+    cp "$ROOT_DIR/assets/WheelSee.icns" "$RESOURCES_DIR/WheelSee.icns"
+    /usr/libexec/PlistBuddy -c "Delete CFBundleIconFile" "$CONTENTS/Info.plist" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Add CFBundleIconFile string WheelSee.icns" "$CONTENTS/Info.plist"
+fi
+if [[ "$(lipo -archs "$MACOS_DIR/WheelSee")" != "$ARCH" ]]; then
+    echo "ERROR: built executable does not match $ARCH runner" >&2
+    exit 1
+fi
 
 echo "== Validating Info.plist =="
 plutil -lint "$CONTENTS/Info.plist"
@@ -44,10 +72,10 @@ if otool -L "$MACOS_DIR/WheelSee" | tail -n +2 | grep -Ev '^\s*(/System/Library/
 fi
 
 echo "== Code signing (identity: $SIGN_IDENTITY) =="
-SIGNING_TIER="AD-HOC (LOCAL DEV/TESTING ONLY — NOT DISTRIBUTABLE)"
+SIGNING_TIER="AD-HOC (NOT APPLE-NOTARIZED)"
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
     codesign --force --sign - --entitlements "$ROOT_DIR/Resources/WheelSee.entitlements" "$APP_BUNDLE"
-    echo "NOTE: Built with ad-hoc signature for local development/testing only (NOT a notarized release)."
+    echo "NOTE: Ad-hoc signed; not Apple-notarized. Downloaded builds may be blocked by Gatekeeper."
 else
     codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" --entitlements "$ROOT_DIR/Resources/WheelSee.entitlements" "$APP_BUNDLE"
     if [[ "$SIGN_IDENTITY" == *"Developer ID Application"* ]]; then
@@ -59,7 +87,7 @@ fi
 
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
-DIST_ZIP="$BUILD_DIR/WheelSee-0.1.0-$(uname -m).zip"
+DIST_ZIP="$BUILD_DIR/WheelSee-$RELEASE_VERSION-$ARCH.zip"
 rm -f "$DIST_ZIP"
 ditto -c -k --keepParent "$APP_BUNDLE" "$DIST_ZIP"
 
