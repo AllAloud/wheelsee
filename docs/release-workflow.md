@@ -10,6 +10,8 @@ draft. A rerun may refresh draft assets but will not overwrite a published
 release. A maintainer reviews the final evidence and publishes the draft
 explicitly; the workflow does not publish or create a tag.
 
+A maintainer can manually run the workflow with a preview version from the Actions tab to exercise the same two builds and verify the ZIP artifacts without creating a tag or release. The draft-release job is skipped for these previews.
+
 The generated bundle's short version is taken from the tag, with the CI
 run number as the bundle build number. For local development, the defaults
 come from Resources/Info.plist. Release packaging requires the app icon.
