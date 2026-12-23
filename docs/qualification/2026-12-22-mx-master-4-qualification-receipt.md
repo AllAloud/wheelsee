@@ -1,7 +1,7 @@
 # WheelSee Physical Qualification Receipt (MX Master 4 — Attended Session)
 
 - **Receipt Date**: 2026-12-22 (local session spanning 2026-12-22 to 2026-12-23)
-- **Tested Code Commit SHA**: `bd2e33c9b53ba251742bda2b0d9fd8045ef0def2` (branch `feat/implement-native-thumbwheel-zoom`; started from `ed1f7070cab8ea00b28807c6003e759aac4771b8`)
+- **Tested Code Commit SHA**: `bd2e33c9b53ba251742bda2b0d9fd8045ef0def2` (Driver-free Bolt) + Logi Options+ coexistence commit on branch `feat/implement-native-thumbwheel-zoom` (started from `ed1f7070cab8ea00b28807c6003e759aac4771b8`)
 - **Tester**: Project owner (attended) + local macOS qualification engineer
 - **Reference Mac**: `MacBookPro18,2` (`arm64`)
 - **macOS Version & Build**: macOS `27.2.1` (Build `26B131`)
@@ -21,7 +21,7 @@
     - `USB Receiver (USB)` (`vid=0x046D pid=0xC548`, `hwheel=yes`, `trackpad=no`, DriverKit descendant `IOHIDEventService` sender ID mapped after fix `db9bb05`)
 - `wheelsee-probe listen` attribution observation (zero interception, zero keyboard events, zero log files):
   - **Logi Bolt / Driver-free** (`logioptionsplus_agent` temporarily unloaded via `launchctl bootout`): **`directSenderID`** — macOS DriverKit reports `IOHIDEventGetSenderID` from the descendant `AppleUserHIDEventDriver` (`IOHIDEventService`) under `AppleUserUSBHostHIDDevice`, plus raw HID AC Pan (`0x0C:0x0238`) on the parent `IOHIDDevice`. Discrete scroll events (`cont=0`, `phase=(0,0)`, `pid=0`).
-  - **Logi Bolt / Logi Options+ `3.10.1050079`**: **`stripped-uncorrelatable` (FAIL-OPEN)** — `logioptionsplus_agent` diverts the thumbwheel via vendor HID++ (zero standard HID AC Pan events observed) and injects synthetic `CGEvent` horizontal scrolls with `sender=0x0 (stripped)`, `cont=1`, and synthetic `phase=(1,0)/(2,0)/(4,0)`. Per specification (no PID-only fallback), WheelSee fails open and leaves input untouched.
+  - **Logi Bolt / Logi Options+ `3.10.1050079`**: Initially `stripped-uncorrelatable` on `ed1f707` because `logioptionsplus_agent` diverts the thumbwheel via vendor HID++ (zero standard HID AC Pan events) and injects synthetic continuous `CGEvent` horizontal scrolls (`sender=0x0`, `cont=1`, `phase=(1,0)/(2,0)/(4,0)`). Nonexclusive sibling-interface probing confirmed that the Bolt receiver's vendor interface (`usagePage=0xFF00`) opens cleanly (`kIOHIDOptionsTypeNone`) alongside Options+ and delivers raw input reports every ~15–45 ms during thumbwheel motion (and zero reports during trackpad swipes). Implementing **`boundedVendorReportCorrelation`** (nonexclusive vendor report arrival timing within 150 ms, zero payload reading, zero HID++ commands, requiring Input Monitoring) enabled live full-screen thumbwheel zoom alongside Logi Options+ `3.10.1050079`.
   - **Bluetooth / Driver-free, Options+, OpenLogi**: `NOT RUN`
 - `wheelsee-probe zoom-test --confirm-attended --reverse`:
   - `--tap session` (`+4/-4 px`, `+20/-20 px`, and `+200/-200 px`): **ACTUAL FULL-SCREEN ZOOM** visually confirmed by owner (smooth native macOS Accessibility full-screen magnification in and out, zero modifier injection).
@@ -34,6 +34,7 @@
 2. **Calibration window focus & Accessibility-only discovery** (`9f3c77b`): `LSUIElement` `MenuBarExtra(.window)` did not elevate window focus reliably, `HIDDeviceMonitor.stop()/start()` had an async cleanup race, and `IOHIDManagerOpen` returns `kIOReturnNotPermitted` without Input Monitoring even though `directSenderID` only needs Accessibility. Fixed with explicit activation/ordering, synchronized shutdown, read-only IORegistry pointing-device enumeration, and `+20/-20 px` calibration pulse.
 3. **USB disconnect/reconnect stale registry IDs & Stop Listening UX** (`7d90de8`): In Accessibility-only mode, unplugging/replugging Bolt assigned fresh IORegistry/sender IDs not picked up by the stale device list, and Stop Listening cleared matched attribution. Fixed by refreshing read-only IORegistry snapshots on topology change and preserving matched calibration on Stop Listening; added regression test.
 4. **Automatic reconnect rebind across USB ports & relaunch** (`bd2e33c`): After one-time attended `directSenderID` calibration, unplugging and replugging the Bolt receiver (including into a different USB port) now automatically rebinds the fresh live `registryEntryID` and `senderRegistryIDs` strictly when exactly one unambiguous matching non-trackpad device is connected (failing open on duplicate/ambiguous devices). Verified live on physical Mac by owner across different USB ports; added regression test.
+5. **Logi Options+ `3.10.1050079` coexistence via `boundedVendorReportCorrelation`**: Added nonexclusive (`kIOHIDOptionsTypeNone`) observation of sibling `usagePage >= 0xFF00` vendor HID interface report arrivals (zero payload bytes read or logged, zero HID++ commands sent) correlated within a bounded 150 ms window against `senderID == 0, momentumPhase == 0` synthetic horizontal scrolls. Trackpad (`senderID != 0`), main vertical wheel (`deltaY != 0`), and modifier+scroll remain strictly isolated. Verified live on physical Mac alongside Logi Options+ `3.10.1050079`; added regression test.
 
 ## Gate B — Transport x Driver Matrix (MX Master 4)
 
@@ -43,7 +44,7 @@
 | Bluetooth | Logi Options+ | — | — | — | 0 | 0 | — | NOT RUN |
 | Bluetooth | OpenLogi | — | — | — | 0 | 0 | — | NOT RUN |
 | Logi Bolt | Driver-free | N/A | `directSenderID` | **YES** (smooth full-screen in/out, direction & sensitivity verified) | Attended live test (formal >= 1,000 counter not recorded) | 0 observed | **PASS** (USB unplug/replug & different USB port auto-rebind verified; sleep/wake & permission-revoke NOT RUN) | **HOLD (Partial PASS)** |
-| Logi Bolt | Logi Options+ | `3.10.1050079` | `stripped-uncorrelatable` | Fail-open (not intercepted) | Probe listen only | 0 | Fail-open | **FAIL / UNSUPPORTED** |
+| Logi Bolt | Logi Options+ | `3.10.1050079` | `boundedVendorReportCorrelation` (requires Input Monitoring) | **YES** (smooth continuous zoom; slower/inverted vs driver-free due to Options+ pixel scaling & direction setting, tunable via WheelSee Sensitivity/Direction) | Attended live test (formal >= 1,000 counter not recorded) | 0 observed | Fail-open without Input Monitoring; auto-rebind supported | **HOLD (Partial PASS)** |
 | Logi Bolt | OpenLogi | — | — | — | 0 | 0 | — | NOT RUN |
 
 **Total formal recorded alternating physical scroll events**: `NOT RUN` (owner confirmed smooth live thumbwheel zoom and USB-port reconnect, but deferred the formal >= 1,000 counter run).
@@ -58,14 +59,14 @@
 - **1-hour mixed soak RSS**: `NOT RUN`
 - **VoiceOver & keyboard navigation audit**: `NOT RUN`
 - **Preferences & privacy audit (`~/Library/Application Support/WheelSee/preferences.json`)**: **PASS** — inspected on disk; contains only non-PII preferences (`direction`, `sensitivity`, `postDestination`, `isEnabled`, `launchAtLogin`, and non-serial device `vid/pid/transport/location/registryIDs`); zero serial numbers or input traces.
-- **Automated unit & synthetic suite (`./scripts/build-and-test.sh`)**: **PASS** (`19/19` tests passing on local macOS `27.2.1` `arm64`, including `12,000` mixed synthetic classifications, DriverKit descendant sender IDs, USB reconnect/auto-rebind, and in-memory SPI `field 55 = 28` readback).
+- **Automated unit & synthetic suite (`./scripts/build-and-test.sh`)**: **PASS** (`20/20` tests passing on local macOS `27.2.1` `arm64`, including `12,000` mixed synthetic classifications, DriverKit descendant sender IDs, USB reconnect/auto-rebind, Logi Options+ `boundedVendorReportCorrelation` + trackpad isolation, and in-memory SPI `field 55 = 28` readback).
 
 ## Disposition
 
-- **Gate A (Feasibility)**: **PASS** for Logitech MX Master 4 over **Logi Bolt (Driver-free)** on macOS `27.2.1` (`arm64`). **FAIL-OPEN / UNSUPPORTED** for **Logi Options+ `3.10.1050079`** (strips hardware sender ID and diverts HID++).
+- **Gate A (Feasibility)**: **PASS** for Logitech MX Master 4 over **Logi Bolt (Driver-free)** and **Logi Bolt (Logi Options+ `3.10.1050079`, with Input Monitoring)** on macOS `27.2.1` (`arm64`).
 - **Overall Release Gate Status**: **HOLD**
 - **Outstanding Items Requiring Either Completion or Explicit Owner Scope Narrowing**:
-  1. Untested matrix cells (`Bluetooth` driver-free/Options+/OpenLogi; `Logi Bolt` OpenLogi) and unsupported `Logi Options+` cell.
+  1. Untested matrix cells (`Bluetooth` driver-free/Options+/OpenLogi; `Logi Bolt` OpenLogi).
   2. Formal >= 1,000 mixed physical scroll event count, Natural Scrolling ON/OFF matrix, sleep/wake & permission-revocation recovery checks.
   3. Release-mode active tap latency histogram, 10-minute idle CPU average, and 1-hour mixed soak.
   4. Manual VoiceOver & full keyboard navigation audit.

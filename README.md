@@ -8,12 +8,11 @@ WheelSee is part of the [AllAloud](https://github.com/AllAloud) accessibility ec
 
 ## Status
 
-**Pre-release candidate (Gate A feasible on Logi Bolt Driver-free; overall release HOLD pending remaining Gate B/C qualification or owner scope narrowing).**
+**Pre-release candidate (Gate A feasible on Logi Bolt Driver-free and Logi Bolt + Logi Options+ `3.10.1050079`; overall release HOLD pending remaining Gate B/C qualification or owner scope narrowing).**
 
 - **Physically verified (attended on `MacBookPro18,2` arm64, macOS `27.2.1` build `26B131`)**:
   - **Logitech MX Master 4 via Logi Bolt USB Receiver (Driver-free)**: smooth native macOS full-screen Accessibility Zoom in and out via `Session Tap` (`field 55 = 28`, zero keyboard modifier injection), `directSenderID` attribution via DriverKit descendant `IOHIDEventService`, direction/sensitivity tuning, and automatic reconnect rebinding across USB ports.
-- **Verified fail-open / unsupported**:
-  - **Logi Options+ `3.10.1050079` (Logi Bolt)**: diverts the thumbwheel via vendor HID++ and strips hardware `senderID` (`0x0`) with synthetic gesture phases; WheelSee intentionally fails open and leaves scrolling untouched.
+  - **Logitech MX Master 4 via Logi Bolt USB Receiver + Logi Options+ `3.10.1050079`**: live full-screen Accessibility Zoom alongside Options+ using nonexclusive `boundedVendorReportCorrelation` (requires **Input Monitoring** permission; zero HID++ commands sent and zero payload bytes read). Because Options+ sends continuous pixel deltas with its own speed/direction settings, tune WheelSee's **Sensitivity** and **Zoom Direction** controls to taste.
 - **Not yet qualified (`NOT RUN / HOLD`)**: Bluetooth transport, OpenLogi, formal >= 1,000 mixed physical event count, 10-minute idle CPU / 1-hour soak, VoiceOver/keyboard audit, and Developer ID signing/notarization. See [2026-12-22 MX Master 4 qualification receipt](docs/qualification/2026-12-22-mx-master-4-qualification-receipt.md).
 
 ## Build, test, and package locally (macOS 13+ / Swift 5.10+)

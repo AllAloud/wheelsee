@@ -459,6 +459,149 @@ final class WheelSeeCoreTests: XCTestCase {
         XCTAssertEqual(engine.classify(otherSenderEvent), .passThrough(.unselectedOrUnknownSender))
     }
 
+    func testLogiOptionsPlusBoundedVendorReportCorrelationAndTrackpadIsolation() {
+        // Real Logi Options+ behavior observed on MX Master 4 over Logi Bolt:
+        // Options+ diverts thumbwheel to sibling vendor HID interface (usagePage 0xFF00)
+        // and posts synthetic continuous horizontal scrolls with senderID == 0 and phase 1/2/4.
+        let boltDevice = DeviceFingerprint(
+            registryEntryID: 0x10003C294,
+            senderRegistryIDs: [0x10003C294, 0x10003C2B0],
+            vendorID: 0x046D,
+            productID: 0xC548,
+            locationID: 0x02100000,
+            productName: "USB Receiver",
+            manufacturer: "Logitech",
+            transportRaw: "USB",
+            supportsHorizontalWheel: true
+        )
+
+        var acc = CalibrationAccumulator(targetDevice: boltDevice)
+        let vendorSample = RawHIDWheelSample(
+            timestampNs: 100_000_000,
+            registryEntryID: boltDevice.registryEntryID,
+            axis: .vendorReport,
+            rawDelta: 1
+        )
+        acc.observe(
+            scroll: ScrollEventSnapshot(
+                timestampNs: 109_000_000,
+                senderID: 0,
+                sourceProcessID: 43504,
+                isContinuous: true,
+                scrollPhase: 1,
+                momentumPhase: 0,
+                pointAxis2: -4
+            ),
+            recentHIDSamples: [vendorSample]
+        )
+        acc.observe(
+            scroll: ScrollEventSnapshot(
+                timestampNs: 125_000_000,
+                senderID: 0,
+                sourceProcessID: 43504,
+                isContinuous: true,
+                scrollPhase: 2,
+                momentumPhase: 0,
+                pointAxis2: -5
+            ),
+            recentHIDSamples: [vendorSample]
+        )
+        // Trackpad swipe during calibration (senderID != 0, phase=2) must NOT pollute calibration.
+        acc.observe(
+            scroll: ScrollEventSnapshot(
+                timestampNs: 130_000_000,
+                senderID: 0x100033FCD,
+                isContinuous: true,
+                scrollPhase: 2,
+                momentumPhase: 0,
+                pointAxis2: 3
+            ),
+            recentHIDSamples: [vendorSample]
+        )
+
+        guard let cal = acc.buildProposedCalibration(nativeZoomVerified: true, nowUptimeNs: 140_000_000) else {
+            return XCTFail("Expected boundedVendorReportCorrelation calibration for Options+ Bolt")
+        }
+        XCTAssertEqual(cal.attributionMode, .boundedVendorReportCorrelation)
+
+        var engine = ZoomClassifierEngine(
+            preferences: WheelSeePreferences(isEnabled: true),
+            permissions: PermissionSnapshot(accessibilityGranted: true, inputMonitoringGranted: true, inputMonitoringRequired: true)
+        )
+        engine.registerDevice(boltDevice)
+        engine.applyCalibration(cal)
+        XCTAssertEqual(engine.operationalState, .active)
+
+        // Fresh vendor report (< 100 ms) + synthetic Options+ phase 1/2/4 -> emits smooth zoom!
+        engine.recordRawHIDSample(RawHIDWheelSample(
+            timestampNs: 200_000_000,
+            registryEntryID: boltDevice.registryEntryID,
+            axis: .vendorReport,
+            rawDelta: 1
+        ))
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(
+                timestampNs: 210_000_000,
+                senderID: 0,
+                isContinuous: true,
+                scrollPhase: 1,
+                momentumPhase: 0,
+                pointAxis2: -4
+            )),
+            .emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: -4, fixedPtDelta: -4.0))
+        )
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(
+                timestampNs: 226_000_000,
+                senderID: 0,
+                isContinuous: true,
+                scrollPhase: 2,
+                momentumPhase: 0,
+                pointAxis2: -9
+            )),
+            .emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: -9, fixedPtDelta: -9.0))
+        )
+
+        // Trackpad horizontal swipe (senderID != 0) MUST ALWAYS pass through even within 100 ms!
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(
+                timestampNs: 230_000_000,
+                senderID: 0x100033FCD,
+                isContinuous: true,
+                scrollPhase: 2,
+                momentumPhase: 0,
+                pointAxis2: 6
+            )),
+            .passThrough(.trackpadOrMomentumPhase)
+        )
+
+        // Main vertical wheel under Options+ (senderID == 0, pointAxis1 != 0) MUST pass through!
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(
+                timestampNs: 232_000_000,
+                senderID: 0,
+                isContinuous: true,
+                scrollPhase: 0,
+                momentumPhase: 0,
+                pointAxis1: 13
+            )),
+            .passThrough(.verticalOrMixedAxis)
+        )
+
+        // Stale vendor report (> 150 ms) MUST fail open!
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(
+                timestampNs: 400_000_000,
+                senderID: 0,
+                isContinuous: true,
+                scrollPhase: 2,
+                momentumPhase: 0,
+                pointAxis2: -5
+            )),
+            .passThrough(.hidCorrelationNoMatch)
+        )
+    }
+
     func testSafeAutoRebindAfterUSBReconnectAndRejectsAmbiguousDuplicateMouse() {
         let initialBolt = DeviceFingerprint(
             registryEntryID: 0x10002AB48,

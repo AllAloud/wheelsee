@@ -56,10 +56,11 @@ public final class WheelSeeController: ObservableObject {
         let effectiveLocation = postLocation ?? NativeZoomPostLocation(destination: loaded.postDestination)
         self.zoomAdapter = NativeZoomAdapter(postLocation: effectiveLocation)
         // Only allow automatic active re-entry on launch if the user previously completed
-        // attended direct-sender calibration and left WheelSee enabled; otherwise start disabled.
+        // attended calibration and left WheelSee enabled; otherwise start disabled.
         var initialPrefs = loaded
+        let savedMode = loaded.autoRebindCalibration?.attributionMode
         let canAutoRebind = loaded.isEnabled
-            && loaded.autoRebindCalibration?.attributionMode == .directSenderID
+            && (savedMode == .directSenderID || savedMode == .boundedVendorReportCorrelation)
             && loaded.autoRebindCalibration?.nativeZoomVerified == true
         initialPrefs.isEnabled = canAutoRebind
         initialPrefs.postDestination = effectiveLocation.destination
@@ -398,7 +399,8 @@ public final class WheelSeeController: ObservableObject {
     public func refreshPermissions() {
         let previouslyHadIM = permissions.inputMonitoringGranted
         let requiresIM: Bool = engineStorage.withLock { bundle in
-            bundle.engine.calibration?.attributionMode == .boundedHIDCorrelation
+            let mode = bundle.engine.calibration?.attributionMode
+            return mode == .boundedHIDCorrelation || mode == .boundedVendorReportCorrelation
         }
         let perms = PermissionService.currentSnapshot(inputMonitoringRequired: requiresIM)
         engineStorage.withLock { bundle in
@@ -439,7 +441,11 @@ public final class WheelSeeController: ObservableObject {
                     let recent = bundle.engine.hidBuffer.snapshotChronological()
                     acc.observe(scroll: snapshot, recentHIDSamples: recent)
                     bundle.calibrationAccumulator = acc
-                    return (acc.directSenderMatches, acc.hidCorrelatedMatches, acc.ambiguousEvents)
+                    return (
+                        acc.directSenderMatches,
+                        acc.hidCorrelatedMatches + acc.vendorReportMatches,
+                        acc.ambiguousEvents
+                    )
                 }
                 if let updatedCounts {
                     Task { @MainActor [weak self] in

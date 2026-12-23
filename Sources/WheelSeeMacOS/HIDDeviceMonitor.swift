@@ -16,6 +16,30 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
     public typealias DevicesChangedHandler = @Sendable ([DeviceFingerprint]) -> Void
     public typealias RawSampleHandler = @Sendable (RawHIDWheelSample) -> Void
 
+    fileprivate final class VendorReportBox {
+        let vendorID: Int
+        let productID: Int
+        let locationID: UInt32
+        let buffer: UnsafeMutablePointer<UInt8>
+        let capacity: Int
+        weak var monitor: HIDDeviceMonitor?
+
+        init(vendorID: Int, productID: Int, locationID: UInt32, monitor: HIDDeviceMonitor, capacity: Int = 64) {
+            self.vendorID = vendorID
+            self.productID = productID
+            self.locationID = locationID
+            self.capacity = capacity
+            self.buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+            self.buffer.initialize(repeating: 0, count: capacity)
+            self.monitor = monitor
+        }
+
+        deinit {
+            buffer.deinitialize(count: capacity)
+            buffer.deallocate()
+        }
+    }
+
     private let lock = UnfairLock()
     private var manager: IOHIDManager?
     private var thread: Thread?
@@ -25,6 +49,7 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
     private var stoppedSemaphore: DispatchSemaphore?
     private var devicesByRegistryID: [UInt64: DeviceFingerprint] = [:]
     private var registryIDByDevicePtr: [UnsafeRawPointer: UInt64] = [:]
+    private var vendorBoxesByDevicePtr: [UnsafeRawPointer: VendorReportBox] = [:]
 
     private let onDevicesChanged: DevicesChangedHandler
     private let onRawSample: RawSampleHandler
@@ -102,7 +127,10 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
                 kIOHIDDeviceUsagePageKey as String: kHIDPage_GenericDesktop,
                 kIOHIDDeviceUsageKey as String: kHIDUsage_GD_Pointer
             ]
-            IOHIDManagerSetDeviceMatchingMultiple(mgr, [mouseMatch, pointerMatch] as CFArray)
+            let vendorMatch: [String: Any] = [
+                kIOHIDDeviceUsagePageKey as String: 0xFF00
+            ]
+            IOHIDManagerSetDeviceMatchingMultiple(mgr, [mouseMatch, pointerMatch, vendorMatch] as CFArray)
 
             let context = Unmanaged.passUnretained(self).toOpaque()
             IOHIDManagerRegisterDeviceMatchingCallback(mgr, hidDeviceMatchedCallback, context)
@@ -159,6 +187,7 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
                     self.running = false
                     self.devicesByRegistryID.removeAll()
                     self.registryIDByDevicePtr.removeAll()
+                    self.vendorBoxesByDevicePtr.removeAll()
                 }
             }
         }
@@ -294,10 +323,42 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
     }
 
     fileprivate func handleDeviceMatched(_ device: IOHIDDevice) {
+        let devPtr = Unmanaged.passUnretained(device).toOpaque()
+        let primaryPage = Self.intProperty(device, key: kIOHIDPrimaryUsagePageKey) ?? 0
+        if primaryPage >= 0xFF00 {
+            let vendorID = Self.intProperty(device, key: kIOHIDVendorIDKey) ?? 0
+            let productID = Self.intProperty(device, key: kIOHIDProductIDKey) ?? 0
+            let locationID = UInt32(truncatingIfNeeded: Self.intProperty(device, key: kIOHIDLocationIDKey) ?? 0)
+            guard vendorID != 0, productID != 0 else { return }
+            let box = VendorReportBox(
+                vendorID: vendorID,
+                productID: productID,
+                locationID: locationID,
+                monitor: self
+            )
+            let alreadyRegistered: Bool = lock.withLock {
+                if vendorBoxesByDevicePtr[UnsafeRawPointer(devPtr)] != nil {
+                    return true
+                }
+                vendorBoxesByDevicePtr[UnsafeRawPointer(devPtr)] = box
+                return false
+            }
+            if !alreadyRegistered {
+                let ctx = Unmanaged.passUnretained(box).toOpaque()
+                IOHIDDeviceRegisterInputReportCallback(
+                    device,
+                    box.buffer,
+                    box.capacity,
+                    hidVendorInputReportCallback,
+                    ctx
+                )
+            }
+            return
+        }
+
         guard let fingerprint = Self.buildFingerprint(for: device) else {
             return
         }
-        let devPtr = Unmanaged.passUnretained(device).toOpaque()
         let updatedList: [DeviceFingerprint] = lock.withLock {
             registryIDByDevicePtr[UnsafeRawPointer(devPtr)] = fingerprint.registryEntryID
             devicesByRegistryID[fingerprint.registryEntryID] = fingerprint
@@ -308,6 +369,14 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
 
     fileprivate func handleDeviceRemoved(_ device: IOHIDDevice) {
         let devPtr = Unmanaged.passUnretained(device).toOpaque()
+        let removedVendorBox: VendorReportBox? = lock.withLock {
+            vendorBoxesByDevicePtr.removeValue(forKey: UnsafeRawPointer(devPtr))
+        }
+        if let box = removedVendorBox {
+            IOHIDDeviceRegisterInputReportCallback(device, box.buffer, 0, nil, nil)
+            return
+        }
+
         let updatedList: [DeviceFingerprint]? = lock.withLock {
             guard let regID = registryIDByDevicePtr.removeValue(forKey: UnsafeRawPointer(devPtr)) else {
                 return nil
@@ -318,6 +387,27 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
         if let updatedList {
             onDevicesChanged(updatedList)
         }
+    }
+
+    fileprivate func handleVendorInputReport(vendorID: Int, productID: Int, locationID: UInt32) {
+        let matchedRegID: UInt64? = lock.withLock {
+            let candidates = devicesByRegistryID.values.filter { dev in
+                !dev.isBuiltInOrTrackpad && dev.vendorID == vendorID && dev.productID == productID
+            }
+            if let exact = candidates.first(where: { $0.locationID == locationID }) {
+                return exact.registryEntryID
+            }
+            return candidates.count == 1 ? candidates[0].registryEntryID : nil
+        }
+        guard let matchedRegID, matchedRegID != 0 else { return }
+
+        let sample = RawHIDWheelSample(
+            timestampNs: DispatchTime.now().uptimeNanoseconds,
+            registryEntryID: matchedRegID,
+            axis: .vendorReport,
+            rawDelta: 1
+        )
+        onRawSample(sample)
     }
 
     fileprivate func handleInputValue(_ value: IOHIDValue) {
@@ -501,4 +591,22 @@ private func hidInputValueCallback(
     guard let context else { return }
     let monitor = Unmanaged<HIDDeviceMonitor>.fromOpaque(context).takeUnretainedValue()
     monitor.handleInputValue(value)
+}
+
+private func hidVendorInputReportCallback(
+    _ context: UnsafeMutableRawPointer?,
+    _ result: IOReturn,
+    _ sender: UnsafeMutableRawPointer?,
+    _ type: IOHIDReportType,
+    _ reportID: UInt32,
+    _ report: UnsafeMutablePointer<UInt8>,
+    _ reportLength: CFIndex
+) {
+    guard result == kIOReturnSuccess, reportLength > 0, let context else { return }
+    let box = Unmanaged<HIDDeviceMonitor.VendorReportBox>.fromOpaque(context).takeUnretainedValue()
+    box.monitor?.handleVendorInputReport(
+        vendorID: box.vendorID,
+        productID: box.productID,
+        locationID: box.locationID
+    )
 }

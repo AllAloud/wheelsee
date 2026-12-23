@@ -197,17 +197,21 @@ public struct CalibrationAccumulator: Sendable, Equatable {
     public let targetDevice: DeviceFingerprint
     public private(set) var directSenderMatches: Int = 0
     public private(set) var hidCorrelatedMatches: Int = 0
+    public private(set) var vendorReportMatches: Int = 0
     public private(set) var hidSameSignCount: Int = 0
     public private(set) var hidOppositeSignCount: Int = 0
     public private(set) var ambiguousEvents: Int = 0
     public let correlationWindowNs: UInt64
+    public let vendorCorrelationWindowNs: UInt64
 
     public init(
         targetDevice: DeviceFingerprint,
-        correlationWindowNs: UInt64 = 25_000_000
+        correlationWindowNs: UInt64 = 25_000_000,
+        vendorCorrelationWindowNs: UInt64 = 150_000_000
     ) {
         self.targetDevice = targetDevice
         self.correlationWindowNs = correlationWindowNs
+        self.vendorCorrelationWindowNs = vendorCorrelationWindowNs
     }
 
     public mutating func observe(
@@ -217,7 +221,6 @@ public struct CalibrationAccumulator: Sendable, Equatable {
         guard scroll.hasNonZeroHorizontalAxis,
               !scroll.hasNonZeroVerticalOrTertiaryAxis,
               !scroll.modifiers.hasBlockingModifier,
-              scroll.scrollPhase == 0,
               scroll.momentumPhase == 0,
               scroll.userData != WheelSeeEventConstants.originMarker,
               scroll.eventTypeField55 != WheelSeeEventConstants.nativeZoomEventType,
@@ -226,6 +229,9 @@ public struct CalibrationAccumulator: Sendable, Equatable {
         }
 
         if scroll.senderID != 0 {
+            // Trackpad and hardware gesture events carry a non-zero senderID and non-zero phase;
+            // ignore phased events here so trackpad swipes never pollute mouse calibration.
+            guard scroll.scrollPhase == 0 else { return }
             if targetDevice.matchesSenderID(scroll.senderID) {
                 directSenderMatches += 1
             } else {
@@ -234,7 +240,7 @@ public struct CalibrationAccumulator: Sendable, Equatable {
             return
         }
 
-        // senderID == 0: check for clean, exclusive raw HID horizontal sample from targetDevice.
+        // senderID == 0: check for concurrent activity from any other pointing device.
         let otherDeviceActive = recentHIDSamples.contains { sample in
             sample.registryEntryID != targetDevice.registryEntryID
                 && scroll.timestampNs >= sample.timestampNs
@@ -245,26 +251,51 @@ public struct CalibrationAccumulator: Sendable, Equatable {
             return
         }
 
-        let targetHorizontal = recentHIDSamples.last { sample in
-            sample.registryEntryID == targetDevice.registryEntryID
-                && sample.axis == .horizontal
-                && sample.rawDelta != 0
-                && scroll.timestampNs >= sample.timestampNs
-                && (scroll.timestampNs - sample.timestampNs) <= correlationWindowNs
-        }
-        guard let sample = targetHorizontal,
-              let auth = DeltaNormalizer.authoritativeHorizontalDelta(from: scroll) else {
-            ambiguousEvents += 1
+        // 1. Prefer strict 1:1 raw HID horizontal AC Pan match (phaseless).
+        if scroll.scrollPhase == 0,
+           let sample = recentHIDSamples.last(where: { sample in
+               sample.registryEntryID == targetDevice.registryEntryID
+                   && sample.axis == .horizontal
+                   && sample.rawDelta != 0
+                   && scroll.timestampNs >= sample.timestampNs
+                   && (scroll.timestampNs - sample.timestampNs) <= correlationWindowNs
+           }),
+           let auth = DeltaNormalizer.authoritativeHorizontalDelta(from: scroll) {
+            hidCorrelatedMatches += 1
+            let sameSign = (sample.rawDelta > 0 && auth.value > 0) || (sample.rawDelta < 0 && auth.value < 0)
+            if sameSign {
+                hidSameSignCount += 1
+            } else {
+                hidOppositeSignCount += 1
+            }
             return
         }
 
-        hidCorrelatedMatches += 1
-        let sameSign = (sample.rawDelta > 0 && auth.value > 0) || (sample.rawDelta < 0 && auth.value < 0)
-        if sameSign {
-            hidSameSignCount += 1
-        } else {
-            hidOppositeSignCount += 1
+        // 2. Otherwise check bounded nonexclusive sibling vendor-interface activity
+        //    (e.g., Logi Options+ diverting thumbwheel over HID++ and posting synthetic
+        //    continuous horizontal scrolls with phase 0/1/2/4 and senderID == 0).
+        let isAllowedSyntheticPhase = scroll.scrollPhase == 0
+            || scroll.scrollPhase == 1
+            || scroll.scrollPhase == 2
+            || scroll.scrollPhase == 4
+        if isAllowedSyntheticPhase,
+           recentHIDSamples.contains(where: { sample in
+               sample.registryEntryID == targetDevice.registryEntryID
+                   && sample.axis == .vendorReport
+                   && scroll.timestampNs >= sample.timestampNs
+                   && (scroll.timestampNs - sample.timestampNs) <= vendorCorrelationWindowNs
+           }) {
+            vendorReportMatches += 1
+            return
         }
+
+        // Ignore trailing gesture-end frames (phase == 4) after vendor reports have already
+        // matched cleanly; genuine foreign-device conflicts are caught above.
+        if scroll.scrollPhase == 4 && vendorReportMatches > 0 {
+            return
+        }
+
+        ambiguousEvents += 1
     }
 
     public func buildProposedCalibration(
@@ -301,6 +332,22 @@ public struct CalibrationAccumulator: Sendable, Equatable {
                 transport: targetDevice.transport,
                 attributionMode: .boundedHIDCorrelation,
                 hidToEventSign: sign,
+                nativeZoomVerified: nativeZoomVerified,
+                calibratedAtUptimeNs: nowUptimeNs
+            )
+        }
+        if vendorReportMatches >= minimumSamples && ambiguousEvents == 0 {
+            return SelectedDeviceCalibration(
+                registryEntryID: targetDevice.registryEntryID,
+                senderRegistryIDs: targetDevice.senderRegistryIDs,
+                localSelectionKey: targetDevice.localSelectionKey,
+                vendorID: targetDevice.vendorID,
+                productID: targetDevice.productID,
+                locationID: targetDevice.locationID,
+                displayName: targetDevice.displayName,
+                transport: targetDevice.transport,
+                attributionMode: .boundedVendorReportCorrelation,
+                hidToEventSign: 1,
                 nativeZoomVerified: nativeZoomVerified,
                 calibratedAtUptimeNs: nowUptimeNs
             )

@@ -110,6 +110,10 @@ public enum AttributionMode: String, Codable, Sendable, Equatable {
     /// Driver-synthesized horizontal scroll (senderID == 0) correlated 1:1 with
     /// fresh, exclusive nonexclusive raw HID horizontal ticks from the selected device.
     case boundedHIDCorrelation
+    /// Driver-synthesized horizontal scroll (senderID == 0, momentumPhase == 0) correlated
+    /// within a bounded window with nonexclusive raw input report activity on the selected
+    /// device's sibling vendor HID interface (e.g., Logi Options+ diverting thumbwheel).
+    case boundedVendorReportCorrelation
 }
 
 /// Immutable record of an explicitly selected and calibrated physical mouse.

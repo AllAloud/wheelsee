@@ -142,12 +142,34 @@ public struct BoundedHIDRingBuffer: Sendable, Equatable {
         storage[idx] = entry
         return entry.sample
     }
+
+    /// Checks whether a fresh nonexclusive vendor-interface input report arrived for
+    /// `targetRegistryID` within `maxAgeNs`. Does not consume the sample because vendor
+    /// drivers (e.g., Logi Options+) interpolate multiple smooth scroll frames per report.
+    public func hasRecentVendorReport(
+        targetRegistryID: UInt64,
+        at eventTimestampNs: UInt64,
+        maxAgeNs: UInt64
+    ) -> Bool {
+        for i in 0..<capacity {
+            guard let entry = storage[i],
+                  entry.sample.registryEntryID == targetRegistryID,
+                  entry.sample.axis == .vendorReport,
+                  eventTimestampNs >= entry.sample.timestampNs,
+                  (eventTimestampNs - entry.sample.timestampNs) <= maxAgeNs else {
+                continue
+            }
+            return true
+        }
+        return false
+    }
 }
 
 /// Pure, deterministic, allocation-free classification and fail-open state machine.
 public struct ZoomClassifierEngine: Sendable, Equatable {
     public static let defaultHIDCorrelationWindowNs: UInt64 = 25_000_000 // 25 ms
     public static let defaultOtherDeviceSilenceWindowNs: UInt64 = 50_000_000 // 50 ms
+    public static let defaultVendorReportWindowNs: UInt64 = 150_000_000 // 150 ms
 
     public private(set) var operationalState: OperationalState
     public private(set) var permissions: PermissionSnapshot
@@ -161,6 +183,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
 
     public let hidCorrelationWindowNs: UInt64
     public let otherDeviceSilenceWindowNs: UInt64
+    public let vendorReportWindowNs: UInt64
 
     public init(
         preferences: WheelSeePreferences = WheelSeePreferences(),
@@ -169,7 +192,8 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             inputMonitoringGranted: false
         ),
         hidCorrelationWindowNs: UInt64 = ZoomClassifierEngine.defaultHIDCorrelationWindowNs,
-        otherDeviceSilenceWindowNs: UInt64 = ZoomClassifierEngine.defaultOtherDeviceSilenceWindowNs
+        otherDeviceSilenceWindowNs: UInt64 = ZoomClassifierEngine.defaultOtherDeviceSilenceWindowNs,
+        vendorReportWindowNs: UInt64 = ZoomClassifierEngine.defaultVendorReportWindowNs
     ) {
         self.preferences = preferences
         self.permissions = permissions
@@ -181,6 +205,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         self.counters = ClassificationCounters()
         self.hidCorrelationWindowNs = hidCorrelationWindowNs
         self.otherDeviceSilenceWindowNs = otherDeviceSilenceWindowNs
+        self.vendorReportWindowNs = vendorReportWindowNs
         self.operationalState = .disabled
         recomputeOperationalState()
     }
@@ -242,7 +267,9 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         calibration = newCalibration
         preferences.selectedDeviceKey = newCalibration.localSelectionKey
         preferences.selectedDeviceDisplayName = newCalibration.displayName
-        if newCalibration.attributionMode == .directSenderID && newCalibration.nativeZoomVerified {
+        if (newCalibration.attributionMode == .directSenderID
+            || newCalibration.attributionMode == .boundedVendorReportCorrelation)
+            && newCalibration.nativeZoomVerified {
             preferences.autoRebindCalibration = newCalibration
         }
         normalizer.reset()
@@ -260,7 +287,8 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
               preferences.isEnabled,
               permissions.isAuthorizedForActiveTap,
               let saved = preferences.autoRebindCalibration,
-              saved.attributionMode == .directSenderID,
+              (saved.attributionMode == .directSenderID
+                || (saved.attributionMode == .boundedVendorReportCorrelation && permissions.inputMonitoringGranted)),
               saved.nativeZoomVerified else {
             return false
         }
@@ -296,7 +324,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             locationID: matched.locationID,
             displayName: matched.displayName,
             transport: matched.transport,
-            attributionMode: .directSenderID,
+            attributionMode: saved.attributionMode,
             hidToEventSign: 1,
             nativeZoomVerified: true,
             calibratedAtUptimeNs: nowUptimeNs
@@ -440,9 +468,18 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             counters.passedThrough &+= 1
             return .passThrough(.modifierKeyHeld)
         }
-        if snapshot.scrollPhase != 0 || snapshot.momentumPhase != 0 {
+        if snapshot.momentumPhase != 0 {
             counters.passedThrough &+= 1
             return .passThrough(.trackpadOrMomentumPhase)
+        }
+        if snapshot.scrollPhase != 0 {
+            let allowSyntheticDriverPhase = cal.attributionMode == .boundedVendorReportCorrelation
+                && snapshot.senderID == 0
+                && (snapshot.scrollPhase == 1 || snapshot.scrollPhase == 2 || snapshot.scrollPhase == 4)
+            if !allowSyntheticDriverPhase {
+                counters.passedThrough &+= 1
+                return .passThrough(.trackpadOrMomentumPhase)
+            }
         }
         if snapshot.hasNonZeroVerticalOrTertiaryAxis {
             counters.passedThrough &+= 1
@@ -495,6 +532,33 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
                 if expectedEventPositive != actualEventPositive {
                     counters.passedThrough &+= 1
                     return .passThrough(.hidCorrelationSignMismatch)
+                }
+            }
+
+        case .boundedVendorReportCorrelation:
+            if snapshot.senderID != 0 {
+                // If an event carries a positive hardware senderID (e.g., driver stopped or
+                // trackpad/other mouse), require an exact phaseless match on the selected device.
+                guard snapshot.scrollPhase == 0 && cal.matchesSenderID(snapshot.senderID) else {
+                    counters.passedThrough &+= 1
+                    return .passThrough(.unselectedOrUnknownSender)
+                }
+            } else {
+                if hidBuffer.hasConcurrentOtherDeviceActivity(
+                    excluding: cal.registryEntryID,
+                    at: snapshot.timestampNs,
+                    silenceWindowNs: otherDeviceSilenceWindowNs
+                ) {
+                    counters.passedThrough &+= 1
+                    return .passThrough(.hidCorrelationAmbiguousConcurrentDevice)
+                }
+                guard hidBuffer.hasRecentVendorReport(
+                    targetRegistryID: cal.registryEntryID,
+                    at: snapshot.timestampNs,
+                    maxAgeNs: vendorReportWindowNs
+                ) else {
+                    counters.passedThrough &+= 1
+                    return .passThrough(.hidCorrelationNoMatch)
                 }
             }
         }
