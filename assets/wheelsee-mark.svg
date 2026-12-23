@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">WheelSee</title>
+  <desc id="desc">A bright mint eye with a scroll-wheel pupil inside a deep navy rounded square.</desc>
+  <defs>
+    <linearGradient id="surface" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#243C4B"/>
+      <stop offset="1" stop-color="#101D2B"/>
+    </linearGradient>
+    <linearGradient id="mint" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#AAFFE3"/>
+      <stop offset="1" stop-color="#4BE1C3"/>
+    </linearGradient>
+  </defs>
+  <rect x="52" y="56" width="920" height="920" rx="224" fill="#09121B" opacity=".25"/>
+  <rect x="52" y="44" width="920" height="920" rx="224" fill="url(#surface)"/>
+  <rect x="56" y="48" width="912" height="912" rx="220" fill="none" stroke="#658197" stroke-opacity=".26" stroke-width="8"/>
+  <path d="M194 504 C284 379 388 326 512 326 S740 379 830 504 C740 629 636 682 512 682 S284 629 194 504Z"
+        fill="none" stroke="url(#mint)" stroke-width="63" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="512" cy="504" r="115" fill="#F5FFFC"/>
+  <rect x="456" y="419" width="112" height="170" rx="55" fill="#203947"/>
+  <path d="M482 461 H542 M477 504 H547 M482 547 H542" fill="none" stroke="#72F4D2" stroke-width="13" stroke-linecap="round"/>
+</svg>
