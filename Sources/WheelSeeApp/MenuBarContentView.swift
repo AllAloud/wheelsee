@@ -159,12 +159,6 @@ struct MenuBarContentView: View {
                     .accessibilityLabel("Clear calibration")
                     .accessibilityHint("Clears the current mouse calibration and returns WheelSee to pass-through mode.")
                 }
-                if cal.attributionMode.isExperimental {
-                    Text("Experimental vendor-report correlation active: cannot guarantee isolation from unrelated vendor traffic or other synthetic horizontal scroll sources.")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
             } else {
                 Text("Not calibrated for this session. All scrolling passes through unchanged.")
                     .font(.caption2)
@@ -258,24 +252,9 @@ struct MenuBarContentView: View {
                 Text("1. In macOS System Settings → Accessibility → Zoom, enable \"Use scroll gesture with modifier keys to zoom\". WheelSee does not modify your macOS Zoom settings.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                Text("2. In your mouse software (Logi Options+ or OpenLogi, if used), keep the thumbwheel mapped to Horizontal Scroll.")
+                Text("2. In Logi Options+, keep the thumbwheel mapped to Horizontal Scroll and grant Input Monitoring so WheelSee can passively observe HID++ 0x2150 thumbwheel notifications alongside Options+.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-
-                Toggle(
-                    "Experimental Logi Options+ Correlation",
-                    isOn: Binding(
-                        get: { controller.preferences.allowExperimentalVendorCorrelation },
-                        set: { controller.setAllowExperimentalVendorCorrelation($0) }
-                    )
-                )
-                .font(.caption2)
-                .accessibilityHint("Opt-in experimental route for Logi Options+ when hardware sender IDs are stripped. Off by default.")
-
-                Text("Off by default (fail open). When Logi Options+ strips hardware sender IDs, passive vendor reports cannot positively exclude unrelated vendor traffic or other synthetic horizontal scroll sources.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 6) {
                     Button("Open Zoom Settings") {

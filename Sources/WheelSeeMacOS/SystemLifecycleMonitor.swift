@@ -31,12 +31,12 @@ public final class SystemLifecycleMonitor {
         )
         workspaceObservers.append(
             ws.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { _ in
-                Task { @MainActor in onInvalidation(.driverOrTopologyChanged) }
+                Task { @MainActor in onInvalidation(.sessionInactive) }
             }
         )
         workspaceObservers.append(
             ws.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { _ in
-                Task { @MainActor in onInvalidation(.driverOrTopologyChanged) }
+                Task { @MainActor in onInvalidation(.sessionActive) }
             }
         )
         defaultObservers.append(

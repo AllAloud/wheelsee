@@ -210,7 +210,7 @@ final class WheelSeeMacOSTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.30)
         XCTAssertFalse(timeoutTap.isRunning)
 
-        // 2. Concurrent stop() called while start() is in-flight cancels creation cleanly.
+        // 2. Concurrent stop() called while start() is in-flight (pre-create) cancels creation cleanly.
         let raceTap = ScrollEventTap(
             mode: .listenOnly,
             classifyHandler: { _ in .passThrough(.inactiveState) },
@@ -229,5 +229,56 @@ final class WheelSeeMacOSTests: XCTestCase {
         wait(for: [exp], timeout: 2.0)
         XCTAssertFalse(startResult.get())
         XCTAssertFalse(raceTap.isRunning)
+
+        // 3. Concurrent stop() called AFTER resource creation (before CFRunLoopRun) cancels cleanly.
+        let postCreateTap = ScrollEventTap(
+            mode: .listenOnly,
+            classifyHandler: { _ in .passThrough(.inactiveState) },
+            tapDisabledHandler: { _ in false },
+            emitFailureHandler: { _ in }
+        )
+        postCreateTap.postCreateDelayForTesting = 0.15
+        let postExp = expectation(description: "post-create start finishes after concurrent stop")
+        let postResult = LockedBox(true)
+        DispatchQueue.global(qos: .userInitiated).async {
+            postResult.set(postCreateTap.start(timeoutSeconds: 2.0))
+            postExp.fulfill()
+        }
+        Thread.sleep(forTimeInterval: 0.04)
+        postCreateTap.stop()
+        wait(for: [postExp], timeout: 2.0)
+        XCTAssertFalse(postResult.get())
+        XCTAssertFalse(postCreateTap.isRunning)
+
+        // 4. Stale generation callbacks MUST fail open and never invoke classifyHandler.
+        let classifyInvoked = LockedBox(false)
+        let staleTap = ScrollEventTap(
+            mode: .active,
+            classifyHandler: { _ in
+                classifyInvoked.set(true)
+                return .absorbSubUnitCarry
+            },
+            tapDisabledHandler: { _ in false },
+            emitFailureHandler: { _ in }
+        )
+        guard let syntheticScroll = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: 0,
+            wheel2: 5,
+            wheel3: 0
+        ) else {
+            return XCTFail("Failed to construct synthetic scroll CGEvent")
+        }
+        let returned = staleTap.handleTapEvent(
+            generation: 0,
+            proxy: nil,
+            type: .scrollWheel,
+            event: syntheticScroll
+        )
+        XCTAssertNotNil(returned)
+        XCTAssertFalse(classifyInvoked.get())
+        XCTAssertFalse(staleTap.isCurrentRunningGeneration(0))
     }
 }

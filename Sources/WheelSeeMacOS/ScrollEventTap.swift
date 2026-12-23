@@ -43,6 +43,16 @@ public final class ScrollEventTap: @unchecked Sendable {
         }
     }
 
+    fileprivate final class CallbackContext {
+        let generation: UInt64
+        weak var tap: ScrollEventTap?
+
+        init(generation: UInt64, tap: ScrollEventTap) {
+            self.generation = generation
+            self.tap = tap
+        }
+    }
+
     public let mode: Mode
     private let zoomAdapter: NativeZoomAdapter
     private let lock = UnfairLock()
@@ -54,8 +64,9 @@ public final class ScrollEventTap: @unchecked Sendable {
     private var generation: UInt64 = 0
     private var state: LifecycleState = .stopped
     private var histogram = LatencyHistogram(capacity: 4096)
-    /// Test-only hook to simulate slow tap creation for race/timeout testing.
+    /// Test-only hooks to deterministically exercise start/stop cancellation races.
     internal var preCreateDelayForTesting: TimeInterval = 0
+    internal var postCreateDelayForTesting: TimeInterval = 0
 
     private let classifyHandler: EventCallback
     private let diagnosticObserver: DiagnosticObserver?
@@ -110,7 +121,8 @@ public final class ScrollEventTap: @unchecked Sendable {
         }
         guard let myGen = startGeneration else { return true }
 
-        let delay = preCreateDelayForTesting
+        let preDelay = preCreateDelayForTesting
+        let postDelay = postCreateDelayForTesting
         let thread = Thread { [weak self] in
             defer { stopped.signal() }
             guard let self else {
@@ -118,8 +130,8 @@ public final class ScrollEventTap: @unchecked Sendable {
                 return
             }
 
-            if delay > 0 {
-                Thread.sleep(forTimeInterval: delay)
+            if preDelay > 0 {
+                Thread.sleep(forTimeInterval: preDelay)
             }
 
             // Bail out before creating any OS resources if stop() or timeout already cancelled this generation.
@@ -131,7 +143,9 @@ public final class ScrollEventTap: @unchecked Sendable {
 
             let mask = CGEventMask(1) << CGEventType.scrollWheel.rawValue
             let tapOptions: CGEventTapOptions = (self.mode == .listenOnly) ? .listenOnly : .defaultTap
-            let userInfo = Unmanaged.passUnretained(self).toOpaque()
+            let callbackContext = CallbackContext(generation: myGen, tap: self)
+            let retainedContext = Unmanaged.passRetained(callbackContext)
+            let userInfo = retainedContext.toOpaque()
 
             guard let port = CGEvent.tapCreate(
                 tap: .cgSessionEventTap,
@@ -141,6 +155,7 @@ public final class ScrollEventTap: @unchecked Sendable {
                 callback: scrollEventTapCallback,
                 userInfo: userInfo
             ) else {
+                retainedContext.release()
                 self.lock.withLock {
                     if self.state == .starting(myGen) {
                         self.state = .stopped
@@ -152,8 +167,12 @@ public final class ScrollEventTap: @unchecked Sendable {
                 return
             }
 
+            // Keep tap disabled until CFRunLoopRun() is genuinely entered and generation is verified.
+            CGEvent.tapEnable(tap: port, enable: false)
+
             guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
                 CFMachPortInvalidate(port)
+                retainedContext.release()
                 self.lock.withLock {
                     if self.state == .starting(myGen) {
                         self.state = .stopped
@@ -166,6 +185,7 @@ public final class ScrollEventTap: @unchecked Sendable {
             }
             guard let rl = CFRunLoopGetCurrent() else {
                 CFMachPortInvalidate(port)
+                retainedContext.release()
                 self.lock.withLock {
                     if self.state == .starting(myGen) {
                         self.state = .stopped
@@ -177,35 +197,64 @@ public final class ScrollEventTap: @unchecked Sendable {
                 return
             }
 
-            // Atomically check whether stop() or timeout cancelled this generation while tapCreate ran.
-            // Never enable or run a cancelled tap.
-            let committed = self.lock.withLock { () -> Bool in
+            if postDelay > 0 {
+                Thread.sleep(forTimeInterval: postDelay)
+            }
+
+            // Schedule activation inside the run loop itself so stop() called right before
+            // CFRunLoopRun() can never be missed and can never leave an enabled tap running.
+            CFRunLoopAddSource(rl, source, .commonModes)
+            CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+                guard let self else {
+                    CGEvent.tapEnable(tap: port, enable: false)
+                    CFRunLoopStop(rl)
+                    ready.signal()
+                    return
+                }
+                let activated = self.lock.withLock { () -> Bool in
+                    guard self.state == .starting(myGen) else {
+                        return false
+                    }
+                    self.state = .running(myGen)
+                    return true
+                }
+                if activated {
+                    CGEvent.tapEnable(tap: port, enable: true)
+                    created.set(true)
+                    ready.signal()
+                } else {
+                    CGEvent.tapEnable(tap: port, enable: false)
+                    CFRunLoopStop(rl)
+                    created.set(false)
+                    ready.signal()
+                }
+            }
+
+            let registered = self.lock.withLock { () -> Bool in
                 guard self.state == .starting(myGen) else {
                     return false
                 }
                 self.machPort = port
                 self.runLoop = rl
                 self.runLoopSource = source
-                self.state = .running(myGen)
                 return true
             }
-            guard committed else {
+            guard registered else {
+                CFRunLoopRemoveSource(rl, source, .commonModes)
                 CFMachPortInvalidate(port)
+                retainedContext.release()
                 created.set(false)
                 ready.signal()
                 return
             }
 
-            CFRunLoopAddSource(rl, source, .commonModes)
-            CGEvent.tapEnable(tap: port, enable: true)
-
-            created.set(true)
-            ready.signal()
+            CFRunLoopWakeUp(rl)
             CFRunLoopRun()
 
             CGEvent.tapEnable(tap: port, enable: false)
             CFRunLoopRemoveSource(rl, source, .commonModes)
             CFMachPortInvalidate(port)
+            retainedContext.release()
 
             self.lock.withLock {
                 if self.generation == myGen {
@@ -262,14 +311,23 @@ public final class ScrollEventTap: @unchecked Sendable {
         }
     }
 
-    fileprivate func handleTapEvent(
-        proxy: CGEventTapProxy,
+    internal var currentGenerationForTesting: UInt64 {
+        lock.withLock { generation }
+    }
+
+    internal func isCurrentRunningGeneration(_ candidateGeneration: UInt64) -> Bool {
+        lock.withLock { state == .running(candidateGeneration) }
+    }
+
+    internal func handleTapEvent(
+        generation eventGeneration: UInt64,
+        proxy: CGEventTapProxy?,
         type: CGEventType,
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
-        // Fail open immediately if this tap is stopping or already stopped.
+        // Fail open immediately if this tap is stopping, stopped, or belongs to a stale generation.
         let activePort: CFMachPort? = lock.withLock {
-            state.isRunning ? machPort : nil
+            state == .running(eventGeneration) ? machPort : nil
         }
         guard activePort != nil else {
             return Unmanaged.passUnretained(event)
@@ -278,7 +336,7 @@ public final class ScrollEventTap: @unchecked Sendable {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             let nowNs = DispatchTime.now().uptimeNanoseconds
             let allowReenable = tapDisabledHandler(nowNs)
-            if allowReenable, let port = lock.withLock({ state.isRunning ? machPort : nil }) {
+            if allowReenable, let port = lock.withLock({ state == .running(eventGeneration) ? machPort : nil }) {
                 CGEvent.tapEnable(tap: port, enable: true)
             } else {
                 stop()
@@ -378,6 +436,9 @@ private func scrollEventTapCallback(
     guard let userInfo else {
         return Unmanaged.passUnretained(event)
     }
-    let tap = Unmanaged<ScrollEventTap>.fromOpaque(userInfo).takeUnretainedValue()
-    return tap.handleTapEvent(proxy: proxy, type: type, event: event)
+    let ctx = Unmanaged<ScrollEventTap.CallbackContext>.fromOpaque(userInfo).takeUnretainedValue()
+    guard let tap = ctx.tap else {
+        return Unmanaged.passUnretained(event)
+    }
+    return tap.handleTapEvent(generation: ctx.generation, proxy: proxy, type: type, event: event)
 }

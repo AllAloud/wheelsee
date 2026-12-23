@@ -83,6 +83,8 @@ public enum OperationalState: Sendable, Equatable {
 public enum InvalidationReason: String, Sendable, Equatable {
     case systemSleep
     case systemWake
+    case sessionInactive
+    case sessionActive
     case deviceDisconnected
     case driverOrTopologyChanged
     case permissionRevoked
@@ -116,10 +118,6 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
     public var selectedDeviceKey: String?
     public var selectedDeviceDisplayName: String?
     public var postDestination: ZoomPostDestination
-    /// Explicit user opt-in for experimental vendor-report correlation (e.g., Logi Options+
-    /// where the vendor driver strips hardware sender IDs and diverts AC Pan over a vendor
-    /// HID interface). Defaults to `false` (fail open).
-    public var allowExperimentalVendorCorrelation: Bool
     /// Previously attended-calibrated mouse (no serial numbers) eligible for safe automatic
     /// rebinding after USB/Bluetooth reconnect, sleep/wake, or app relaunch when uniquely connected.
     public var autoRebindCalibration: SelectedDeviceCalibration?
@@ -132,7 +130,6 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         selectedDeviceKey: String? = nil,
         selectedDeviceDisplayName: String? = nil,
         postDestination: ZoomPostDestination = .session,
-        allowExperimentalVendorCorrelation: Bool = false,
         autoRebindCalibration: SelectedDeviceCalibration? = nil
     ) {
         self.isEnabled = isEnabled
@@ -142,7 +139,6 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         self.selectedDeviceKey = selectedDeviceKey
         self.selectedDeviceDisplayName = selectedDeviceDisplayName
         self.postDestination = postDestination
-        self.allowExperimentalVendorCorrelation = allowExperimentalVendorCorrelation
         self.autoRebindCalibration = autoRebindCalibration
     }
 
@@ -154,7 +150,6 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         case selectedDeviceKey
         case selectedDeviceDisplayName
         case postDestination
-        case allowExperimentalVendorCorrelation
         case autoRebindCalibration
     }
 
@@ -168,8 +163,7 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         self.selectedDeviceKey = try c.decodeIfPresent(String.self, forKey: .selectedDeviceKey)
         self.selectedDeviceDisplayName = try c.decodeIfPresent(String.self, forKey: .selectedDeviceDisplayName)
         self.postDestination = try c.decodeIfPresent(ZoomPostDestination.self, forKey: .postDestination) ?? .session
-        self.allowExperimentalVendorCorrelation = try c.decodeIfPresent(Bool.self, forKey: .allowExperimentalVendorCorrelation) ?? false
-        self.autoRebindCalibration = try c.decodeIfPresent(SelectedDeviceCalibration.self, forKey: .autoRebindCalibration)
+        self.autoRebindCalibration = try? c.decodeIfPresent(SelectedDeviceCalibration.self, forKey: .autoRebindCalibration)
     }
 }
 
@@ -203,34 +197,36 @@ public struct TapRecoveryPolicy: Sendable, Equatable {
 /// supports direct sender identity or bounded nonexclusive HID correlation.
 public struct CalibrationAccumulator: Sendable, Equatable {
     public let targetDevice: DeviceFingerprint
-    public let allowExperimentalVendorCorrelation: Bool
     public let hasDuplicateVendorProductDevices: Bool
     public private(set) var directSenderMatches: Int = 0
     public private(set) var hidCorrelatedMatches: Int = 0
-    public private(set) var vendorReportMatches: Int = 0
+    public private(set) var hidppThumbWheelMatches: Int = 0
     public private(set) var hidSameSignCount: Int = 0
     public private(set) var hidOppositeSignCount: Int = 0
+    public private(set) var hidppSameSignCount: Int = 0
+    public private(set) var hidppOppositeSignCount: Int = 0
+    public private(set) var discoveredHIDPPDeviceIndex: UInt8?
+    public private(set) var discoveredHIDPPFeatureIndex: UInt8?
     public private(set) var ambiguousEvents: Int = 0
     public let correlationWindowNs: UInt64
-    public let vendorCorrelationWindowNs: UInt64
+    public let hidppCorrelationWindowNs: UInt64
 
     public init(
         targetDevice: DeviceFingerprint,
-        allowExperimentalVendorCorrelation: Bool = false,
         hasDuplicateVendorProductDevices: Bool = false,
         correlationWindowNs: UInt64 = 25_000_000,
-        vendorCorrelationWindowNs: UInt64 = 150_000_000
+        hidppCorrelationWindowNs: UInt64 = 120_000_000
     ) {
         self.targetDevice = targetDevice
-        self.allowExperimentalVendorCorrelation = allowExperimentalVendorCorrelation
         self.hasDuplicateVendorProductDevices = hasDuplicateVendorProductDevices
         self.correlationWindowNs = correlationWindowNs
-        self.vendorCorrelationWindowNs = vendorCorrelationWindowNs
+        self.hidppCorrelationWindowNs = hidppCorrelationWindowNs
     }
 
     public mutating func observe(
         scroll: ScrollEventSnapshot,
-        recentHIDSamples: [RawHIDWheelSample]
+        recentHIDSamples: [RawHIDWheelSample],
+        recentHIDPPSamples: [HIDPPThumbWheelSample] = []
     ) {
         guard scroll.hasNonZeroHorizontalAxis,
               !scroll.hasNonZeroVerticalOrTertiaryAxis,
@@ -255,8 +251,12 @@ public struct CalibrationAccumulator: Sendable, Equatable {
         }
 
         // senderID == 0: check for concurrent activity from any other pointing device.
-        let otherSilenceWindow = max(correlationWindowNs * 2, vendorCorrelationWindowNs)
+        let otherSilenceWindow = max(correlationWindowNs * 2, hidppCorrelationWindowNs)
         let otherDeviceActive = recentHIDSamples.contains { sample in
+            sample.registryEntryID != targetDevice.registryEntryID
+                && scroll.timestampNs >= sample.timestampNs
+                && (scroll.timestampNs - sample.timestampNs) <= otherSilenceWindow
+        } || recentHIDPPSamples.contains { sample in
             sample.registryEntryID != targetDevice.registryEntryID
                 && scroll.timestampNs >= sample.timestampNs
                 && (scroll.timestampNs - sample.timestampNs) <= otherSilenceWindow
@@ -298,34 +298,46 @@ public struct CalibrationAccumulator: Sendable, Equatable {
             return
         }
 
-        // 2. Experimental opt-in only: check bounded nonexclusive sibling vendor-interface
-        //    activity (e.g., Logi Options+ diverting thumbwheel over HID++ and posting
-        //    synthetic continuous horizontal scrolls with phase 0/1/2/4 and senderID == 0).
-        //    Default is OFF (fail open) because passive vendor reports cannot prove
-        //    thumbwheel provenance against unrelated vendor traffic or other synthetic sources.
+        // 2. Qualified Logi Options+ coexistence: match continuous sender-0 horizontal scroll
+        //    against a genuine decoded HID++ 2.0 `0x2150` thumbwheel rotation notification
+        //    for the selected device (never generic vendor reports).
         let isAllowedSyntheticPhase = scroll.scrollPhase == 0
             || scroll.scrollPhase == 1
             || scroll.scrollPhase == 2
             || scroll.scrollPhase == 4
-        if allowExperimentalVendorCorrelation,
-           !hasDuplicateVendorProductDevices,
+        if !hasDuplicateVendorProductDevices,
            scroll.isContinuous,
            isAllowedSyntheticPhase,
-           targetDevice.vendorID != 0,
-           targetDevice.productID != 0,
-           recentHIDSamples.contains(where: { sample in
+           let sample = recentHIDPPSamples.last(where: { sample in
                sample.registryEntryID == targetDevice.registryEntryID
-                   && sample.axis == .vendorReport
+                   && sample.delta != 0
+                   && sample.state.isActiveGesture
                    && scroll.timestampNs >= sample.timestampNs
-                   && (scroll.timestampNs - sample.timestampNs) <= vendorCorrelationWindowNs
-           }) {
-            vendorReportMatches += 1
+                   && (scroll.timestampNs - sample.timestampNs) <= hidppCorrelationWindowNs
+           }),
+           let auth = DeltaNormalizer.authoritativeHorizontalDelta(from: scroll) {
+            // Ensure all observed 0x2150 notifications come from one consistent (deviceIndex, featureIndex).
+            if let existingSlot = discoveredHIDPPDeviceIndex,
+               let existingFeature = discoveredHIDPPFeatureIndex,
+               (existingSlot != sample.deviceIndex || existingFeature != sample.featureIndex) {
+                ambiguousEvents += 1
+                return
+            }
+            discoveredHIDPPDeviceIndex = sample.deviceIndex
+            discoveredHIDPPFeatureIndex = sample.featureIndex
+            hidppThumbWheelMatches += 1
+            let sameSign = (sample.delta > 0 && auth.value > 0) || (sample.delta < 0 && auth.value < 0)
+            if sameSign {
+                hidppSameSignCount += 1
+            } else {
+                hidppOppositeSignCount += 1
+            }
             return
         }
 
-        // Ignore trailing gesture-end frames (phase == 4) after experimental vendor reports
-        // have already matched cleanly; genuine foreign-device conflicts are caught above.
-        if allowExperimentalVendorCorrelation && scroll.scrollPhase == 4 && vendorReportMatches > 0 {
+        // Ignore trailing gesture-end frames (phase == 4) after 0x2150 reports have already
+        // matched cleanly; genuine foreign-device conflicts are caught above.
+        if scroll.scrollPhase == 4 && hidppThumbWheelMatches > 0 {
             return
         }
 
@@ -376,10 +388,16 @@ public struct CalibrationAccumulator: Sendable, Equatable {
                 osVersionString: osVersionString
             )
         }
-        if allowExperimentalVendorCorrelation
-            && !hasDuplicateVendorProductDevices
-            && vendorReportMatches >= minimumSamples
-            && ambiguousEvents == 0 {
+        if !hasDuplicateVendorProductDevices,
+           hidppThumbWheelMatches >= minimumSamples,
+           ambiguousEvents == 0,
+           let devIdx = discoveredHIDPPDeviceIndex,
+           let featIdx = discoveredHIDPPFeatureIndex {
+            // Require consistent sign during calibration (either all same or all opposite).
+            guard hidppSameSignCount == 0 || hidppOppositeSignCount == 0 else {
+                return nil
+            }
+            let sign = hidppSameSignCount >= hidppOppositeSignCount ? 1 : -1
             return SelectedDeviceCalibration(
                 registryEntryID: targetDevice.registryEntryID,
                 senderRegistryIDs: targetDevice.senderRegistryIDs,
@@ -389,8 +407,10 @@ public struct CalibrationAccumulator: Sendable, Equatable {
                 locationID: targetDevice.locationID,
                 displayName: targetDevice.displayName,
                 transport: targetDevice.transport,
-                attributionMode: .boundedVendorReportCorrelation,
-                hidToEventSign: 1,
+                attributionMode: .hidppThumbWheelCorrelation,
+                hidToEventSign: sign,
+                hidppDeviceIndex: devIdx,
+                hidppFeatureIndex: featIdx,
                 nativeZoomVerified: nativeZoomVerified,
                 calibratedAtUptimeNs: nowUptimeNs,
                 postDestination: postDestination,

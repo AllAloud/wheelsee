@@ -20,6 +20,7 @@ public struct CalibrationProgress: Sendable, Equatable {
 private struct EngineStateBundle {
     var engine: ZoomClassifierEngine
     var calibrationAccumulator: CalibrationAccumulator?
+    var recentHIDPPSamples: [HIDPPThumbWheelSample] = []
 }
 
 /// Main-actor coordinator binding the pure `ZoomClassifierEngine` to the macOS adapters,
@@ -61,8 +62,7 @@ public final class WheelSeeController: ObservableObject {
         var initialPrefs = loaded
         let savedCal = loaded.autoRebindCalibration
         let savedMode = savedCal?.attributionMode
-        let modeAllowed = savedMode == .directSenderID
-            || (savedMode == .boundedVendorReportCorrelation && loaded.allowExperimentalVendorCorrelation)
+        let modeAllowed = savedMode == .directSenderID || savedMode == .hidppThumbWheelCorrelation
         let routeMatches = savedCal?.postDestination == effectiveLocation.destination
         let osMatches = savedCal?.osVersionString == nil
             || savedCal?.osVersionString == NativeZoomAdapter.currentOSVersionString
@@ -74,7 +74,7 @@ public final class WheelSeeController: ObservableObject {
         initialPrefs.isEnabled = canAutoRebind
         initialPrefs.postDestination = effectiveLocation.destination
         initialPrefs.launchAtLogin = LoginItemController.isEnabled
-        let requiresIM = canAutoRebind && (savedMode == .boundedVendorReportCorrelation || savedMode == .boundedHIDCorrelation)
+        let requiresIM = canAutoRebind && (savedMode == .hidppThumbWheelCorrelation || savedMode == .boundedHIDCorrelation)
         let perms = PermissionService.currentSnapshot(inputMonitoringRequired: requiresIM)
         let initialEngine = ZoomClassifierEngine(preferences: initialPrefs, permissions: perms)
 
@@ -106,6 +106,17 @@ public final class WheelSeeController: ObservableObject {
                 onRawSample: { sample in
                     storage.withLock { bundle in
                         bundle.engine.recordRawHIDSample(sample)
+                    }
+                },
+                onHIDPPSample: { sample in
+                    storage.withLock { bundle in
+                        bundle.engine.recordHIDPPThumbWheelSample(sample)
+                        if bundle.calibrationAccumulator != nil {
+                            if bundle.recentHIDPPSamples.count >= 32 {
+                                bundle.recentHIDPPSamples.removeFirst()
+                            }
+                            bundle.recentHIDPPSamples.append(sample)
+                        }
                     }
                 }
             )
@@ -184,21 +195,6 @@ public final class WheelSeeController: ObservableObject {
         if operationalState.isActive {
             ensureScrollTapRunning(mode: .active)
         } else if !calibrationProgress.isCapturing {
-            scrollTap?.stop()
-            scrollTap = nil
-        }
-        preferencesStore.save(preferences)
-    }
-
-    public func setAllowExperimentalVendorCorrelation(_ allow: Bool) {
-        guard preferences.allowExperimentalVendorCorrelation != allow else { return }
-        var updated = preferences
-        updated.allowExperimentalVendorCorrelation = allow
-        engineStorage.withLock { bundle in
-            bundle.engine.updatePreferences(updated)
-        }
-        syncPublishedState()
-        if !operationalState.isActive && !calibrationProgress.isCapturing {
             scrollTap?.stop()
             scrollTap = nil
         }
@@ -338,9 +334,9 @@ public final class WheelSeeController: ObservableObject {
             var prefs = bundle.engine.preferences
             prefs.isEnabled = false
             bundle.engine.updatePreferences(prefs)
+            bundle.recentHIDPPSamples.removeAll(keepingCapacity: true)
             bundle.calibrationAccumulator = CalibrationAccumulator(
                 targetDevice: liveDevice,
-                allowExperimentalVendorCorrelation: prefs.allowExperimentalVendorCorrelation,
                 hasDuplicateVendorProductDevices: hasDuplicateReceivers
             )
         }
@@ -463,14 +459,21 @@ public final class WheelSeeController: ObservableObject {
                 ? bundle.engine.preferences.autoRebindCalibration?.attributionMode
                 : nil
             let effectiveMode = activeMode ?? savedMode
-            return effectiveMode == .boundedHIDCorrelation || effectiveMode == .boundedVendorReportCorrelation
+            return effectiveMode == .boundedHIDCorrelation || effectiveMode == .hidppThumbWheelCorrelation
         }
         let perms = PermissionService.currentSnapshot(inputMonitoringRequired: requiresIM)
-        engineStorage.withLock { bundle in
+        let suspended: Bool = engineStorage.withLock { bundle in
             bundle.engine.updatePermissions(perms)
+            return bundle.engine.isSuspended
+        }
+        if suspended {
+            scrollTap?.stop()
+            scrollTap = nil
+            syncPublishedState()
+            return
         }
         // If Input Monitoring transitioned from denied -> granted while running, restart the
-        // nonexclusive HID monitor so macOS begins delivering raw wheel samples immediately.
+        // nonexclusive HID monitor so macOS begins delivering raw HID & HID++ 0x2150 samples immediately.
         if !previouslyHadIM && perms.inputMonitoringGranted, let existingHID = hidMonitor {
             existingHID.stop()
             _ = existingHID.start()
@@ -507,12 +510,13 @@ public final class WheelSeeController: ObservableObject {
             diagnosticObserver: { [weak self] snapshot in
                 let updatedCounts: (direct: Int, hid: Int, ambiguous: Int)? = storage.withLock { bundle in
                     guard var acc = bundle.calibrationAccumulator else { return nil }
-                    let recent = bundle.engine.hidBuffer.snapshotChronological()
-                    acc.observe(scroll: snapshot, recentHIDSamples: recent)
+                    let recentHID = bundle.engine.hidBuffer.snapshotChronological()
+                    let recentHIDPP = bundle.recentHIDPPSamples
+                    acc.observe(scroll: snapshot, recentHIDSamples: recentHID, recentHIDPPSamples: recentHIDPP)
                     bundle.calibrationAccumulator = acc
                     return (
                         acc.directSenderMatches,
-                        acc.hidCorrelatedMatches + acc.vendorReportMatches,
+                        acc.hidCorrelatedMatches + acc.hidppThumbWheelMatches,
                         acc.ambiguousEvents
                     )
                 }
@@ -599,19 +603,24 @@ public final class WheelSeeController: ObservableObject {
         wakeRecoveryTask = nil
         scrollTap?.stop()
         scrollTap = nil
-        engineStorage.withLock { bundle in
+        let stillSuspended: Bool = engineStorage.withLock { bundle in
             bundle.calibrationAccumulator = nil
+            bundle.recentHIDPPSamples.removeAll(keepingCapacity: true)
             bundle.engine.invalidate(reason: reason)
+            return bundle.engine.isSuspended
         }
         syncPublishedState()
 
-        // On wake or session/display topology changes (never during sleep), refresh the live
-        // device snapshot and attempt safe unambiguous rebind even if the device list did not
-        // change across sleep/wake.
+        // Never re-arm while asleep or while the macOS login session is inactive.
+        guard !stillSuspended else { return }
+
+        // On wake, session activation, or display topology changes, refresh the live
+        // device snapshot and attempt safe unambiguous rebind even if the device list
+        // did not change across sleep/wake.
         switch reason {
-        case .systemWake, .driverOrTopologyChanged:
+        case .systemWake, .sessionActive, .driverOrTopologyChanged:
             refreshLiveDeviceSnapshotAndRecover()
-            if reason == .systemWake {
+            if reason == .systemWake || reason == .sessionActive {
                 wakeRecoveryTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     guard !Task.isCancelled, let self else { return }
@@ -624,10 +633,11 @@ public final class WheelSeeController: ObservableObject {
     }
 
     /// Re-queries connected devices (live HID monitor or read-only IORegistry) and attempts
-    /// safe unambiguous rebind when enabled and authorized — even if the device list stayed
-    /// identical across sleep/wake or permission re-grant.
+    /// safe unambiguous rebind when enabled, active (not suspended), and authorized — even
+    /// if the device list stayed identical across sleep/wake or permission re-grant.
     private func refreshLiveDeviceSnapshotAndRecover() {
-        guard !calibrationProgress.isCapturing else { return }
+        let suspended = engineStorage.withLock { $0.engine.isSuspended }
+        guard !suspended, !calibrationProgress.isCapturing else { return }
         let liveDevices: [DeviceFingerprint]
         if let monitor = hidMonitor, monitor.isLiveHIDMonitoring {
             liveDevices = monitor.currentDevices()
@@ -639,13 +649,22 @@ public final class WheelSeeController: ObservableObject {
 
     private func attemptSafeRecoveryIfEligible() {
         let currentOS = NativeZoomAdapter.currentOSVersionString
-        let rebound: Bool = engineStorage.withLock { bundle in
-            bundle.engine.tryAutoRebind(
+        let (suspended, rebound): (Bool, Bool) = engineStorage.withLock { bundle in
+            guard !bundle.engine.isSuspended else {
+                return (true, false)
+            }
+            let didRebind = bundle.engine.tryAutoRebind(
                 nowUptimeNs: DispatchTime.now().uptimeNanoseconds,
                 currentOSVersion: currentOS
             )
+            return (false, didRebind)
         }
         syncPublishedState()
+        if suspended {
+            scrollTap?.stop()
+            scrollTap = nil
+            return
+        }
         if operationalState.isActive && (rebound || scrollTap == nil || !(scrollTap?.isRunning ?? false)) {
             ensureScrollTapRunning(mode: .active)
             if rebound {

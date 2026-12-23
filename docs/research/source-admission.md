@@ -44,3 +44,16 @@ Record source URL, SHA, file, author/copyright, exact license text, intended cod
   - Apple WebKit `Tools/TestRunnerShared/spi/CoreGraphicsTestSPI.h` (`2b067ff578ade4f1c1278693ab92fa5e28ac9dd4`, Apple © 2016, BSD-2-Clause-style) cited solely for the integer constants: event type field `55`, `kCGSEventZoom = 28`, and `kCGSEventGesture = 29` (excluded).
   - Dynamic `dlsym` probe of `CGEventCopyIOHIDEvent` and `IOHIDEventGetSenderID` isolated inside `Sources/CWheelSeeSPI/` with fail-open fallback.
 - **Excluded / quarantined techniques confirmed absent**: Zero use of `CGEventField(87)` / CalmMouse / Mac Mouse Fix techniques, zero use of OpenLogi zoom-fix implementation or referenced reverse-engineering notes, zero GPL/AGPL or unlicensed code.
+
+## Admitted MIT adaptation for Logi Options+ HID++ 2.0 `0x2150` passive observation (2026-12-23)
+
+- **Source**: [MXSwipe](https://github.com/mstallone/mxswipe) (`Sources/MXSwipe/HIDPP.swift`, `Sources/MXSwipe/ThumbWheel.swift`, `Sources/MXSwipe/HIDDevice.swift`, `Sources/MXSwipe/Session.swift`, `Tests/MXSwipeTests/HIDPPPacketTests.swift`)
+- **Immutable revision**: `d244902979230e2eb5bd5c99169393fdf01ac0d7`
+- **Author / Copyright**: `Copyright (c) 2026 Matt Stallone`
+- **License verified at revision**: MIT License (verified in `LICENSE` at `d244902979230e2eb5bd5c99169393fdf01ac0d7`).
+- **Companion official protocol documentation**: [Logitech cpg-docs `hidpp20/README.rst`](https://github.com/Logitech/cpg-docs/blob/f9107a4e3190d798f9be8c5d596f255f5e5741d2/hidpp20/README.rst) (`f9107a4e3190d798f9be8c5d596f255f5e5741d2`).
+- **Transitive provenance review**: Clean, standalone Swift with zero external dependencies and no restricted/GPL/proprietary headers or mixed lineage; aligns directly with Logitech's public HID++ 2.0 packet framing specification.
+- **Selective adaptation & modifications**:
+  - Adapted ONLY the minimal HID++ 2.0 packet framing (`HIDPPPacket`), read-only `IRoot.getFeature(0x2150)` discovery with rotating `softwareID`, `0x2150` thumbwheel notification decoder (`HIDPPThumbWheelReport`: signed 16-bit rotation + gesture state `inactive/began/changed/ended`), and nonexclusive `usagePage >= 0xFF00 && maxOutputReportSize >= 20` IOHID interface filtering into `Sources/WheelSeeCore/HIDPPThumbWheel.swift` and `Sources/WheelSeeMacOS/HIDPPThumbWheelObserver.swift`.
+  - **Explicitly excluded**: MXSwipe's mouse configuration/diversion writes (`0x2150` function 2 diversion, `0x1B04` Sense Panel diversion, `0x19B0` haptic disable, receiver register `0x00` writes), scroll injection engine, and gesture relay. WheelSee remains strictly read-only and coexists with Logi Options+.
+- **Acceptance decision**: **ADMITTED** with MIT copyright and license text recorded in `THIRD_PARTY_NOTICES.md`.

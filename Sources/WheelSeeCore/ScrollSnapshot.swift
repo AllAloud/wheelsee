@@ -120,10 +120,6 @@ public struct ScrollEventSnapshot: Sendable, Equatable {
 public enum HIDWheelAxis: String, Sendable, Equatable {
     case horizontal
     case vertical
-    /// Nonexclusive raw input report arrival on a sibling vendor-defined HID interface
-    /// (e.g., usagePage 0xFF00 on a Logi Bolt receiver when vendor software diverts AC Pan).
-    /// Payload bytes are never read or logged.
-    case vendorReport
 }
 
 /// Nonexclusive raw HID input observation from IOHIDManager.

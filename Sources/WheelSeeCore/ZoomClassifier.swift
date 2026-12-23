@@ -17,7 +17,6 @@ public enum PassThroughReason: String, Sendable, Equatable {
     case hidCorrelationNoMatch
     case hidCorrelationAmbiguousConcurrentDevice
     case hidCorrelationSignMismatch
-    case experimentalRouteDisabled
     case duplicateReceiverAmbiguous
     case hidCorrelationConcurrentVerticalActivity
     case hidCorrelationNonContinuousSynthetic
@@ -169,36 +168,14 @@ public struct BoundedHIDRingBuffer: Sendable, Equatable {
         }
         return false
     }
-
-    /// Experimental opt-in helper: checks whether a fresh nonexclusive vendor-interface
-    /// input report arrived for `targetRegistryID` within `maxAgeNs`.
-    /// Note: passive vendor report presence alone cannot prove thumbwheel provenance against
-    /// unrelated vendor traffic or other `senderID == 0` synthetic scroll sources; callers
-    /// MUST gate this behind explicit experimental opt-in and fail open on any ambiguity.
-    public func hasRecentVendorReport(
-        targetRegistryID: UInt64,
-        at eventTimestampNs: UInt64,
-        maxAgeNs: UInt64
-    ) -> Bool {
-        for i in 0..<capacity {
-            guard let entry = storage[i],
-                  entry.sample.registryEntryID == targetRegistryID,
-                  entry.sample.axis == .vendorReport,
-                  eventTimestampNs >= entry.sample.timestampNs,
-                  (eventTimestampNs - entry.sample.timestampNs) <= maxAgeNs else {
-                continue
-            }
-            return true
-        }
-        return false
-    }
 }
 
 /// Pure, deterministic, allocation-free classification and fail-open state machine.
 public struct ZoomClassifierEngine: Sendable, Equatable {
     public static let defaultHIDCorrelationWindowNs: UInt64 = 25_000_000 // 25 ms
     public static let defaultOtherDeviceSilenceWindowNs: UInt64 = 50_000_000 // 50 ms
-    public static let defaultVendorReportWindowNs: UInt64 = 150_000_000 // 150 ms
+    public static let defaultHIDPPActiveWindowNs: UInt64 = 120_000_000 // 120 ms
+    public static let defaultHIDPPPostEndDrainWindowNs: UInt64 = 65_000_000 // 65 ms
 
     public private(set) var operationalState: OperationalState
     public private(set) var permissions: PermissionSnapshot
@@ -206,13 +183,23 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
     public private(set) var connectedDevices: [UInt64: DeviceFingerprint]
     public private(set) var calibration: SelectedDeviceCalibration?
     public private(set) var hidBuffer: BoundedHIDRingBuffer
+    public private(set) var hidppTracker: HIDPPThumbWheelGestureTracker
     public private(set) var normalizer: DeltaNormalizer
     public private(set) var recoveryPolicy: TapRecoveryPolicy
     public private(set) var counters: ClassificationCounters
+    public private(set) var isSleeping: Bool = false
+    public private(set) var isSessionInactive: Bool = false
+
+    /// Explicit suspension flag preventing periodic recovery from re-arming the tap
+    /// while the Mac is asleep or the user's macOS login session is inactive.
+    public var isSuspended: Bool {
+        isSleeping || isSessionInactive
+    }
 
     public let hidCorrelationWindowNs: UInt64
     public let otherDeviceSilenceWindowNs: UInt64
-    public let vendorReportWindowNs: UInt64
+    public let hidppActiveWindowNs: UInt64
+    public let hidppPostEndDrainWindowNs: UInt64
 
     public init(
         preferences: WheelSeePreferences = WheelSeePreferences(),
@@ -222,19 +209,22 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         ),
         hidCorrelationWindowNs: UInt64 = ZoomClassifierEngine.defaultHIDCorrelationWindowNs,
         otherDeviceSilenceWindowNs: UInt64 = ZoomClassifierEngine.defaultOtherDeviceSilenceWindowNs,
-        vendorReportWindowNs: UInt64 = ZoomClassifierEngine.defaultVendorReportWindowNs
+        hidppActiveWindowNs: UInt64 = ZoomClassifierEngine.defaultHIDPPActiveWindowNs,
+        hidppPostEndDrainWindowNs: UInt64 = ZoomClassifierEngine.defaultHIDPPPostEndDrainWindowNs
     ) {
         self.preferences = preferences
         self.permissions = permissions
         self.connectedDevices = [:]
         self.calibration = nil
         self.hidBuffer = BoundedHIDRingBuffer(capacity: 32)
+        self.hidppTracker = HIDPPThumbWheelGestureTracker(maxTrackedDevices: 8)
         self.normalizer = DeltaNormalizer()
         self.recoveryPolicy = TapRecoveryPolicy()
         self.counters = ClassificationCounters()
         self.hidCorrelationWindowNs = hidCorrelationWindowNs
         self.otherDeviceSilenceWindowNs = otherDeviceSilenceWindowNs
-        self.vendorReportWindowNs = vendorReportWindowNs
+        self.hidppActiveWindowNs = hidppActiveWindowNs
+        self.hidppPostEndDrainWindowNs = hidppPostEndDrainWindowNs
         self.operationalState = .disabled
         recomputeOperationalState()
     }
@@ -243,7 +233,6 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         let wasEnabled = preferences.isEnabled
         let deviceChanged = preferences.selectedDeviceKey != updated.selectedDeviceKey
         let postDestinationChanged = preferences.postDestination != updated.postDestination
-        let experimentalDisabled = preferences.allowExperimentalVendorCorrelation && !updated.allowExperimentalVendorCorrelation
         preferences = WheelSeePreferences(
             isEnabled: updated.isEnabled,
             direction: updated.direction,
@@ -252,19 +241,10 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             selectedDeviceKey: updated.selectedDeviceKey,
             selectedDeviceDisplayName: updated.selectedDeviceDisplayName,
             postDestination: updated.postDestination,
-            allowExperimentalVendorCorrelation: updated.allowExperimentalVendorCorrelation,
             autoRebindCalibration: updated.autoRebindCalibration
         )
         if postDestinationChanged {
             invalidate(reason: .nativeRouteChanged)
-        } else if experimentalDisabled && (calibration?.attributionMode.isExperimental == true || preferences.autoRebindCalibration?.attributionMode.isExperimental == true) {
-            if preferences.autoRebindCalibration?.attributionMode.isExperimental == true {
-                preferences.autoRebindCalibration = nil
-            }
-            if calibration?.attributionMode.isExperimental == true {
-                calibration = nil
-            }
-            invalidate(reason: .userDisabled)
         } else if !updated.isEnabled && wasEnabled {
             invalidate(reason: .userDisabled)
         } else if deviceChanged {
@@ -311,26 +291,29 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         preferences.selectedDeviceDisplayName = newCalibration.displayName
         let eligibleForAutoRebind = newCalibration.nativeZoomVerified
             && (newCalibration.attributionMode == .directSenderID
-                || (newCalibration.attributionMode == .boundedVendorReportCorrelation
-                    && preferences.allowExperimentalVendorCorrelation))
+                || (newCalibration.attributionMode == .hidppThumbWheelCorrelation
+                    && newCalibration.hidppDeviceIndex != nil
+                    && newCalibration.hidppFeatureIndex != nil))
         if eligibleForAutoRebind {
             preferences.autoRebindCalibration = newCalibration
         }
         normalizer.reset()
         hidBuffer.clear()
+        hidppTracker.clear()
         recoveryPolicy.reset()
         recomputeOperationalState()
     }
 
     /// Safely rebinds a previously attended-calibrated mouse to its fresh live IORegistry
     /// entry & DriverKit sender IDs after USB/Bluetooth reconnect, sleep/wake, or app relaunch
-    /// — strictly when unambiguous and the native zoom route / OS version has not changed.
+    /// — strictly when not suspended, unambiguous, and the native zoom route / OS version matches.
     @discardableResult
     public mutating func tryAutoRebind(
         nowUptimeNs: UInt64,
         currentOSVersion: String? = nil
     ) -> Bool {
-        guard calibration == nil,
+        guard !isSuspended,
+              calibration == nil,
               preferences.isEnabled,
               permissions.isAuthorizedForActiveTap,
               let saved = preferences.autoRebindCalibration,
@@ -348,9 +331,10 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         switch saved.attributionMode {
         case .directSenderID:
             break
-        case .boundedVendorReportCorrelation:
-            guard preferences.allowExperimentalVendorCorrelation,
-                  permissions.inputMonitoringGranted else {
+        case .hidppThumbWheelCorrelation:
+            guard permissions.inputMonitoringGranted,
+                  saved.hidppDeviceIndex != nil,
+                  saved.hidppFeatureIndex != nil else {
                 return false
             }
         case .boundedHIDCorrelation:
@@ -372,9 +356,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         if candidates.count == 1 {
             matched = candidates[0]
         } else {
-            // Experimental vendor correlation can NEVER disambiguate duplicate receivers
-            // because senderID == 0 synthetic events carry no hardware port identity.
-            if saved.attributionMode.isExperimental {
+            if saved.attributionMode == .hidppThumbWheelCorrelation {
                 return false
             }
             guard saved.locationID != 0 else {
@@ -397,7 +379,9 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             displayName: matched.displayName,
             transport: matched.transport,
             attributionMode: saved.attributionMode,
-            hidToEventSign: 1,
+            hidToEventSign: saved.hidToEventSign,
+            hidppDeviceIndex: saved.hidppDeviceIndex,
+            hidppFeatureIndex: saved.hidppFeatureIndex,
             nativeZoomVerified: true,
             calibratedAtUptimeNs: nowUptimeNs,
             postDestination: saved.postDestination,
@@ -410,6 +394,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
     public mutating func invalidate(reason: InvalidationReason) {
         normalizer.reset()
         hidBuffer.clear()
+        hidppTracker.clear()
 
         switch reason {
         case .userDisabled:
@@ -423,9 +408,23 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             let name = calibration?.displayName ?? preferences.selectedDeviceDisplayName ?? "Selected mouse"
             calibration = nil
             operationalState = preferences.isEnabled ? .deviceUnavailable(name) : .disabled
-        case .systemSleep, .systemWake, .driverOrTopologyChanged:
-            // Invalidate live registry identity on topology/sleep/driver transitions so stale
-            // IDs are never trusted blindly.
+        case .systemSleep:
+            isSleeping = true
+            calibration = nil
+            recomputeOperationalState()
+        case .systemWake:
+            isSleeping = false
+            calibration = nil
+            recomputeOperationalState()
+        case .sessionInactive:
+            isSessionInactive = true
+            calibration = nil
+            recomputeOperationalState()
+        case .sessionActive:
+            isSessionInactive = false
+            calibration = nil
+            recomputeOperationalState()
+        case .driverOrTopologyChanged:
             calibration = nil
             recomputeOperationalState()
         case .permissionRevoked:
@@ -453,8 +452,12 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
                     transport: existing.transport,
                     attributionMode: existing.attributionMode,
                     hidToEventSign: existing.hidToEventSign,
+                    hidppDeviceIndex: existing.hidppDeviceIndex,
+                    hidppFeatureIndex: existing.hidppFeatureIndex,
                     nativeZoomVerified: false,
-                    calibratedAtUptimeNs: existing.calibratedAtUptimeNs
+                    calibratedAtUptimeNs: existing.calibratedAtUptimeNs,
+                    postDestination: existing.postDestination,
+                    osVersionString: existing.osVersionString
                 )
             }
             operationalState = .routeUnqualified("Native zoom event construction or handoff failed")
@@ -481,9 +484,17 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         hidBuffer.append(sample)
     }
 
+    public mutating func recordHIDPPThumbWheelSample(_ sample: HIDPPThumbWheelSample) {
+        hidppTracker.record(sample)
+    }
+
     public mutating func recomputeOperationalState() {
         if !preferences.isEnabled {
             operationalState = .disabled
+            return
+        }
+        if isSuspended {
+            operationalState = .awaitingCalibration
             return
         }
         if !permissions.isAuthorizedForActiveTap {
@@ -552,8 +563,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             return .passThrough(.trackpadOrMomentumPhase)
         }
         if snapshot.scrollPhase != 0 {
-            let allowSyntheticDriverPhase = cal.attributionMode == .boundedVendorReportCorrelation
-                && preferences.allowExperimentalVendorCorrelation
+            let allowSyntheticDriverPhase = cal.attributionMode == .hidppThumbWheelCorrelation
                 && snapshot.senderID == 0
                 && snapshot.isContinuous
                 && (snapshot.scrollPhase == 1 || snapshot.scrollPhase == 2 || snapshot.scrollPhase == 4)
@@ -616,12 +626,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
                 }
             }
 
-        case .boundedVendorReportCorrelation:
-            // Experimental route MUST be explicitly enabled; otherwise fail open unconditionally.
-            guard preferences.allowExperimentalVendorCorrelation else {
-                counters.passedThrough &+= 1
-                return .passThrough(.experimentalRouteDisabled)
-            }
+        case .hidppThumbWheelCorrelation:
             if snapshot.senderID != 0 {
                 // If an event carries a positive hardware senderID (e.g., driver stopped or
                 // trackpad/other mouse), require an exact phaseless match on the selected device.
@@ -636,6 +641,10 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
                     counters.passedThrough &+= 1
                     return .passThrough(.hidCorrelationNonContinuousSynthetic)
                 }
+                guard let devIdx = cal.hidppDeviceIndex, let featIdx = cal.hidppFeatureIndex else {
+                    counters.passedThrough &+= 1
+                    return .passThrough(.missingCalibration)
+                }
                 // Fail open whenever multiple receivers/devices with the same VID/PID are attached.
                 let sameModelCount = connectedDevices.values.reduce(into: 0) { count, dev in
                     if !dev.isBuiltInOrTrackpad && dev.vendorID == cal.vendorID && dev.productID == cal.productID {
@@ -646,10 +655,16 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
                     counters.passedThrough &+= 1
                     return .passThrough(.duplicateReceiverAmbiguous)
                 }
+                let silenceWindow = max(otherDeviceSilenceWindowNs, hidppActiveWindowNs)
                 if hidBuffer.hasConcurrentOtherDeviceActivity(
                     excluding: cal.registryEntryID,
                     at: snapshot.timestampNs,
-                    silenceWindowNs: max(otherDeviceSilenceWindowNs, vendorReportWindowNs)
+                    silenceWindowNs: silenceWindow
+                ) || hidppTracker.hasConcurrentOtherDeviceActivity(
+                    excludingRegistryID: cal.registryEntryID,
+                    excludingDeviceIndex: devIdx,
+                    at: snapshot.timestampNs,
+                    silenceWindowNs: silenceWindow
                 ) {
                     counters.passedThrough &+= 1
                     return .passThrough(.hidCorrelationAmbiguousConcurrentDevice)
@@ -662,13 +677,24 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
                     counters.passedThrough &+= 1
                     return .passThrough(.hidCorrelationConcurrentVerticalActivity)
                 }
-                guard hidBuffer.hasRecentVendorReport(
-                    targetRegistryID: cal.registryEntryID,
-                    at: snapshot.timestampNs,
-                    maxAgeNs: vendorReportWindowNs
-                ) else {
+                switch hidppTracker.evaluate(
+                    registryEntryID: cal.registryEntryID,
+                    deviceIndex: devIdx,
+                    featureIndex: featIdx,
+                    eventTimestampNs: snapshot.timestampNs,
+                    eventDelta: authoritative.value,
+                    hidToEventSign: cal.hidToEventSign,
+                    activeReportWindowNs: hidppActiveWindowNs,
+                    postEndDrainWindowNs: hidppPostEndDrainWindowNs
+                ) {
+                case .matched:
+                    break
+                case .noActiveGesture:
                     counters.passedThrough &+= 1
                     return .passThrough(.hidCorrelationNoMatch)
+                case .signMismatch:
+                    counters.passedThrough &+= 1
+                    return .passThrough(.hidCorrelationSignMismatch)
                 }
             }
         }

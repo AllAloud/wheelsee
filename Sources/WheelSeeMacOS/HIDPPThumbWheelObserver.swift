@@ -1,0 +1,266 @@
+// Selectively adapted from MXSwipe (https://github.com/mstallone/mxswipe,
+// commit d244902979230e2eb5bd5c99169393fdf01ac0d7, Copyright (c) 2026 Matt Stallone, MIT License).
+// Strictly nonexclusive and read-only: issues only IRoot.getFeature(0x2150) discovery queries
+// with rotating software IDs and decodes 0x2150 thumbwheel notifications in memory.
+// Never sends configuration, diversion, haptic, or receiver-register write commands.
+
+import CoreFoundation
+import Foundation
+import IOKit
+import IOKit.hid
+import WheelSeeCore
+
+/// Passive, nonexclusive observer for Logitech HID++ 2.0 `0x2150` thumbwheel notifications.
+///
+/// Design invariants:
+/// - Opens only Logitech (`vid=0x046D`) vendor-defined HID++ collections (`usagePage >= 0xFF00`
+///   and `maxOutputReportSize >= 20`) with `kIOHIDOptionsTypeNone` (nonexclusive).
+/// - Discovers per-slot `(deviceIndex, thumbWheelFeatureIndex)` dynamically via read-only
+///   `IRoot.getFeature(0x2150)` using rotating `softwareID` in `0x0B...0x0E`.
+/// - Never writes device configuration, never diverts the thumbwheel or Sense Panel, never
+///   persists raw report payloads, and never reads serial numbers.
+internal final class HIDPPInterfaceSession: @unchecked Sendable {
+    private final class PendingDiscovery {
+        let deviceIndex: UInt8
+        let softwareID: UInt8
+        let semaphore = DispatchSemaphore(value: 0)
+        var reply: HIDPPPacket?
+
+        init(deviceIndex: UInt8, softwareID: UInt8) {
+            self.deviceIndex = deviceIndex
+            self.softwareID = softwareID
+        }
+    }
+
+    let vendorID: Int
+    let productID: Int
+    let locationID: UInt32
+    let isReceiver: Bool
+
+    private let device: IOHIDDevice
+    private let buffer: UnsafeMutablePointer<UInt8>
+    private let bufferCapacity: Int
+    private let discoveryQueue: DispatchQueue
+    private let lock = UnfairLock()
+    private var pendingDiscovery: PendingDiscovery?
+    private var nextSoftwareID: UInt8 = HIDPPPacket.softwareIDRange.lowerBound
+    /// Dynamically discovered map of `deviceIndex -> 0x2150 featureIndex`.
+    private var thumbWheelFeatureBySlot: [UInt8: UInt8] = [:]
+    private var active = true
+
+    private let resolveRegistryID: @Sendable (Int, Int, UInt32) -> UInt64?
+    private let onThumbWheelSample: @Sendable (HIDPPThumbWheelSample) -> Void
+
+    static func isHIDPPCollection(_ device: IOHIDDevice) -> Bool {
+        let vendorID = (IOHIDDeviceGetProperty(device, kIOHIDVendorIDKey as CFString) as? NSNumber)?.intValue ?? 0
+        let primaryPage = (IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
+        let maxOut = (IOHIDDeviceGetProperty(device, kIOHIDMaxOutputReportSizeKey as CFString) as? NSNumber)?.intValue ?? 0
+        return vendorID == HIDPPPacket.logitechVendorID && primaryPage >= 0xFF00 && maxOut >= 20
+    }
+
+    init(
+        device: IOHIDDevice,
+        vendorID: Int,
+        productID: Int,
+        locationID: UInt32,
+        resolveRegistryID: @escaping @Sendable (Int, Int, UInt32) -> UInt64?,
+        onThumbWheelSample: @escaping @Sendable (HIDPPThumbWheelSample) -> Void
+    ) {
+        self.device = device
+        self.vendorID = vendorID
+        self.productID = productID
+        self.locationID = locationID
+        self.isReceiver = (productID == HIDPPPacket.boltReceiverProductID)
+        let maxIn = (IOHIDDeviceGetProperty(device, kIOHIDMaxInputReportSizeKey as CFString) as? NSNumber)?.intValue ?? 64
+        self.bufferCapacity = max(64, maxIn)
+        self.buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: self.bufferCapacity)
+        self.buffer.initialize(repeating: 0, count: self.bufferCapacity)
+        self.discoveryQueue = DispatchQueue(
+            label: "org.allaloud.wheelsee.hidpp-discovery.\(locationID)",
+            qos: .utility
+        )
+        self.resolveRegistryID = resolveRegistryID
+        self.onThumbWheelSample = onThumbWheelSample
+    }
+
+    deinit {
+        invalidate()
+        buffer.deinitialize(count: bufferCapacity)
+        buffer.deallocate()
+    }
+
+    func registerAndDiscover() {
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        IOHIDDeviceRegisterInputReportCallback(
+            device,
+            buffer,
+            bufferCapacity,
+            hidppInputReportCallback,
+            ctx
+        )
+        triggerDiscovery(slots: isReceiver ? [1, 2, 3, 4, 5, 6] : [0xFF, 1, 2, 3, 4, 5, 6])
+    }
+
+    func invalidate() {
+        let pendingToWake: PendingDiscovery? = lock.withLock {
+            active = false
+            thumbWheelFeatureBySlot.removeAll()
+            let p = pendingDiscovery
+            pendingDiscovery = nil
+            return p
+        }
+        pendingToWake?.semaphore.signal()
+        IOHIDDeviceRegisterInputReportCallback(device, buffer, 0, nil, nil)
+    }
+
+    func triggerDiscovery(slots: [UInt8]) {
+        discoveryQueue.async { [weak self] in
+            guard let self else { return }
+            for slot in slots {
+                guard self.lock.withLock({ self.active }) else { return }
+                if self.lock.withLock({ self.thumbWheelFeatureBySlot[slot] != nil }) {
+                    continue
+                }
+                if let featureIndex = self.queryThumbWheelFeatureIndexReadOnly(deviceIndex: slot, timeout: 0.45) {
+                    self.lock.withLock {
+                        if self.active {
+                            self.thumbWheelFeatureBySlot[slot] = featureIndex
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Issues ONE strictly read-only `IRoot.getFeature(0x2150)` query with a rotating
+    /// `softwareID` in `0x0B...0x0E` and waits for the matching reply.
+    private func queryThumbWheelFeatureIndexReadOnly(deviceIndex: UInt8, timeout: TimeInterval) -> UInt8? {
+        let swID: UInt8 = lock.withLock {
+            let current = nextSoftwareID
+            nextSoftwareID = current == HIDPPPacket.softwareIDRange.upperBound
+                ? HIDPPPacket.softwareIDRange.lowerBound
+                : current + 1
+            return current
+        }
+
+        let pending = PendingDiscovery(deviceIndex: deviceIndex, softwareID: swID)
+        let installed: Bool = lock.withLock {
+            guard active, pendingDiscovery == nil else { return false }
+            pendingDiscovery = pending
+            return true
+        }
+        guard installed else { return nil }
+        defer {
+            lock.withLock {
+                if pendingDiscovery === pending {
+                    pendingDiscovery = nil
+                }
+            }
+        }
+
+        let requestData = HIDPPPacket.readOnlyGetFeatureRequest(
+            deviceIndex: deviceIndex,
+            featureID: HIDPPPacket.thumbWheelFeatureID,
+            softwareID: swID
+        )
+        let sendResult: IOReturn = requestData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count == HIDPPPacket.longReportLength else {
+                return kIOReturnBadArgument
+            }
+            return IOHIDDeviceSetReport(
+                device,
+                kIOHIDReportTypeOutput,
+                CFIndex(HIDPPPacket.longReportID),
+                base,
+                raw.count
+            )
+        }
+        guard sendResult == kIOReturnSuccess else {
+            return nil
+        }
+
+        guard pending.semaphore.wait(timeout: .now() + timeout) == .success else {
+            return nil
+        }
+        let reply = lock.withLock { pending.reply }
+        return reply?.discoveredFeatureIndex
+    }
+
+    fileprivate func handleInputReport(_ bytes: UnsafeBufferPointer<UInt8>) {
+        guard let packet = HIDPPPacket.parse(bytes) else { return }
+
+        // 1. Check if this packet answers our own in-flight read-only IRoot.getFeature(0x2150) query.
+        let matchedPending: PendingDiscovery? = lock.withLock {
+            guard let pending = pendingDiscovery,
+                  packet.answersReadOnlyGetFeature(
+                    deviceIndex: pending.deviceIndex,
+                    softwareID: pending.softwareID
+                  ) else {
+                return nil
+            }
+            pending.reply = packet
+            return pending
+        }
+        if let matchedPending {
+            matchedPending.semaphore.signal()
+            return
+        }
+
+        // 2. If a paired wireless device wakes up behind the receiver (0x41 link established)
+        //    and its slot has not been mapped yet, trigger read-only 0x2150 discovery for that slot.
+        if packet.isDeviceConnectionNotification && packet.reportsEstablishedLink {
+            let needsDiscovery = lock.withLock {
+                active && thumbWheelFeatureBySlot[packet.deviceIndex] == nil
+            }
+            if needsDiscovery {
+                triggerDiscovery(slots: [packet.deviceIndex])
+            }
+            return
+        }
+
+        // 3. Strictly decode ONLY genuine 0x2150 thumbwheel notifications (softwareID == 0,
+        //    function == 0) for a dynamically discovered (deviceIndex, featureIndex) pair.
+        //    All unrelated vendor traffic (battery, buttons, haptics, keyboards, replies) is ignored.
+        let expectedFeatureIndex: UInt8? = lock.withLock {
+            guard active else { return nil }
+            return thumbWheelFeatureBySlot[packet.deviceIndex]
+        }
+        guard let expectedFeatureIndex,
+              let report = HIDPPThumbWheelReport(
+                packet: packet,
+                expectedDeviceIndex: packet.deviceIndex,
+                expectedFeatureIndex: expectedFeatureIndex
+              ) else {
+            return
+        }
+
+        guard let regID = resolveRegistryID(vendorID, productID, locationID), regID != 0 else {
+            return
+        }
+
+        let sample = HIDPPThumbWheelSample(
+            timestampNs: DispatchTime.now().uptimeNanoseconds,
+            registryEntryID: regID,
+            deviceIndex: report.deviceIndex,
+            featureIndex: report.featureIndex,
+            delta: report.delta,
+            state: report.state
+        )
+        onThumbWheelSample(sample)
+    }
+}
+
+private func hidppInputReportCallback(
+    _ context: UnsafeMutableRawPointer?,
+    _ result: IOReturn,
+    _ sender: UnsafeMutableRawPointer?,
+    _ type: IOHIDReportType,
+    _ reportID: UInt32,
+    _ report: UnsafeMutablePointer<UInt8>,
+    _ reportLength: CFIndex
+) {
+    guard result == kIOReturnSuccess, reportLength > 0, let context else { return }
+    let session = Unmanaged<HIDPPInterfaceSession>.fromOpaque(context).takeUnretainedValue()
+    let buffer = UnsafeBufferPointer(start: report, count: Int(reportLength))
+    session.handleInputReport(buffer)
+}

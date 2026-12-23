@@ -1,9 +1,45 @@
 # Third-party notices
 
-WheelSee's implementation is 100% original MIT-licensed Swift and C code with zero third-party runtime package dependencies.
+WheelSee has zero third-party runtime package dependencies. Original WheelSee code is licensed under the MIT License (see `LICENSE`). Selectively adapted MIT-licensed code and referenced public factual constants are documented below.
 
-## Referenced public factual constants (no upstream source copied)
+## Selectively adapted MIT-licensed source
 
+- **MXSwipe** (`https://github.com/mstallone/mxswipe`)
+  - Immutable revision: `d244902979230e2eb5bd5c99169393fdf01ac0d7`
+  - Reviewed files: `Sources/MXSwipe/HIDPP.swift`, `Sources/MXSwipe/ThumbWheel.swift`, `Sources/MXSwipe/HIDDevice.swift`, `Sources/MXSwipe/Session.swift`, `Tests/MXSwipeTests/HIDPPPacketTests.swift`
+  - Adapted into: `Sources/WheelSeeCore/HIDPPThumbWheel.swift`, `Sources/WheelSeeMacOS/HIDPPThumbWheelObserver.swift`, and corresponding unit tests in `Tests/WheelSeeCoreTests/`
+  - Scope of adaptation: HID++ 2.0 packet framing, rotating software-ID reply matching, `0x2150` thumbwheel notification decoding (signed 16-bit rotation and gesture state), and nonexclusive HID++ vendor-interface filtering. All mouse configuration/diversion writes, haptic control, and scroll-injection code from MXSwipe are intentionally omitted so WheelSee remains strictly read-only alongside Logi Options+.
+  - License and copyright notice:
+
+```text
+MIT License
+
+Copyright (c) 2026 Matt Stallone
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Referenced public factual documentation (no upstream source copied)
+
+- **Logitech HID++ 2.0 Documentation (`Logitech/cpg-docs` `hidpp20/README.rst`)**
+  - Immutable revision: `f9107a4e3190d798f9be8c5d596f255f5e5741d2`
+  - Usage: Official public documentation of HID++ 2.0 short (`0x10`, 7-byte) and long (`0x11`, 20-byte) packet structure, `IRoot` (`0x0000`) `GetFeature`, and `softwareID` reply scoping.
 - **Apple WebKit `Tools/TestRunnerShared/spi/CoreGraphicsTestSPI.h`**
   - Immutable revision: `2b067ff578ade4f1c1278693ab92fa5e28ac9dd4`
   - Copyright: Copyright (C) 2016 Apple Inc. All rights reserved.

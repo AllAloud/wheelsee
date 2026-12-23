@@ -110,20 +110,11 @@ public enum AttributionMode: String, Codable, Sendable, Equatable {
     /// Driver-synthesized horizontal scroll (senderID == 0) correlated 1:1 with
     /// fresh, exclusive nonexclusive raw HID horizontal ticks from the selected device.
     case boundedHIDCorrelation
-    /// Experimental opt-in route: driver-synthesized continuous horizontal scroll
-    /// (senderID == 0, momentumPhase == 0) correlated within a bounded window with
-    /// nonexclusive raw input report activity on the selected device's sibling vendor
-    /// HID interface (e.g., Logi Options+ diverting thumbwheel).
-    ///
-    /// Limitation: passive vendor report presence cannot independently prove that a
-    /// report was a thumbwheel event (versus battery/button/other-device traffic on a
-    /// shared receiver) or exclude unrelated `senderID == 0` synthetic scroll sources.
-    /// Disabled by default (fails open) unless explicitly opted in by the user.
-    case boundedVendorReportCorrelation
-
-    public var isExperimental: Bool {
-        self == .boundedVendorReportCorrelation
-    }
+    /// Logi Options+ coexistence mode: driver-synthesized continuous horizontal scroll
+    /// (senderID == 0, momentumPhase == 0) correlated with decoded passive HID++ 2.0
+    /// `0x2150` thumbwheel rotation notifications (verified deviceIndex, dynamically
+    /// discovered featureIndex, direction sign, and gesture state boundaries).
+    case hidppThumbWheelCorrelation
 
     public var displayName: String {
         switch self {
@@ -131,8 +122,8 @@ public enum AttributionMode: String, Codable, Sendable, Equatable {
             return "Direct Hardware Sender ID"
         case .boundedHIDCorrelation:
             return "Bounded Raw HID Correlation"
-        case .boundedVendorReportCorrelation:
-            return "Experimental Vendor Report Correlation"
+        case .hidppThumbWheelCorrelation:
+            return "Logi Options+ HID++ 0x2150"
         }
     }
 }
@@ -148,8 +139,12 @@ public struct SelectedDeviceCalibration: Codable, Sendable, Equatable {
     public let displayName: String
     public let transport: DeviceTransport
     public let attributionMode: AttributionMode
-    /// Observed sign relation between raw HID horizontal ticks and CGEvent axis2 (+1 or -1).
+    /// Observed sign relation between raw HID / HID++ 0x2150 ticks and CGEvent axis2 (+1 or -1).
     public let hidToEventSign: Int
+    /// Dynamically discovered HID++ 2.0 device slot index (for `hidppThumbWheelCorrelation`).
+    public let hidppDeviceIndex: UInt8?
+    /// Dynamically discovered HID++ 2.0 `0x2150` feature index (for `hidppThumbWheelCorrelation`).
+    public let hidppFeatureIndex: UInt8?
     /// Whether the user confirmed actual native full-screen magnification worked on this setup.
     public let nativeZoomVerified: Bool
     public let calibratedAtUptimeNs: UInt64
@@ -170,6 +165,8 @@ public struct SelectedDeviceCalibration: Codable, Sendable, Equatable {
         transport: DeviceTransport,
         attributionMode: AttributionMode,
         hidToEventSign: Int = 1,
+        hidppDeviceIndex: UInt8? = nil,
+        hidppFeatureIndex: UInt8? = nil,
         nativeZoomVerified: Bool,
         calibratedAtUptimeNs: UInt64,
         postDestination: ZoomPostDestination = .session,
@@ -190,6 +187,8 @@ public struct SelectedDeviceCalibration: Codable, Sendable, Equatable {
         self.transport = transport
         self.attributionMode = attributionMode
         self.hidToEventSign = hidToEventSign >= 0 ? 1 : -1
+        self.hidppDeviceIndex = hidppDeviceIndex
+        self.hidppFeatureIndex = hidppFeatureIndex
         self.nativeZoomVerified = nativeZoomVerified
         self.calibratedAtUptimeNs = calibratedAtUptimeNs
         self.postDestination = postDestination
@@ -207,6 +206,8 @@ public struct SelectedDeviceCalibration: Codable, Sendable, Equatable {
         case transport
         case attributionMode
         case hidToEventSign
+        case hidppDeviceIndex
+        case hidppFeatureIndex
         case nativeZoomVerified
         case calibratedAtUptimeNs
         case postDestination
@@ -233,6 +234,8 @@ public struct SelectedDeviceCalibration: Codable, Sendable, Equatable {
         self.attributionMode = try c.decode(AttributionMode.self, forKey: .attributionMode)
         let rawSign = try c.decodeIfPresent(Int.self, forKey: .hidToEventSign) ?? 1
         self.hidToEventSign = rawSign >= 0 ? 1 : -1
+        self.hidppDeviceIndex = try c.decodeIfPresent(UInt8.self, forKey: .hidppDeviceIndex)
+        self.hidppFeatureIndex = try c.decodeIfPresent(UInt8.self, forKey: .hidppFeatureIndex)
         self.nativeZoomVerified = try c.decode(Bool.self, forKey: .nativeZoomVerified)
         self.calibratedAtUptimeNs = try c.decode(UInt64.self, forKey: .calibratedAtUptimeNs)
         self.postDestination = try c.decodeIfPresent(ZoomPostDestination.self, forKey: .postDestination) ?? .session

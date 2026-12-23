@@ -15,30 +15,7 @@ import WheelSeeCore
 public final class HIDDeviceMonitor: @unchecked Sendable {
     public typealias DevicesChangedHandler = @Sendable ([DeviceFingerprint]) -> Void
     public typealias RawSampleHandler = @Sendable (RawHIDWheelSample) -> Void
-
-    fileprivate final class VendorReportBox {
-        let vendorID: Int
-        let productID: Int
-        let locationID: UInt32
-        let buffer: UnsafeMutablePointer<UInt8>
-        let capacity: Int
-        weak var monitor: HIDDeviceMonitor?
-
-        init(vendorID: Int, productID: Int, locationID: UInt32, monitor: HIDDeviceMonitor, capacity: Int = 64) {
-            self.vendorID = vendorID
-            self.productID = productID
-            self.locationID = locationID
-            self.capacity = capacity
-            self.buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
-            self.buffer.initialize(repeating: 0, count: capacity)
-            self.monitor = monitor
-        }
-
-        deinit {
-            buffer.deinitialize(count: capacity)
-            buffer.deallocate()
-        }
-    }
+    public typealias HIDPPSampleHandler = @Sendable (HIDPPThumbWheelSample) -> Void
 
     private let lock = UnfairLock()
     private var manager: IOHIDManager?
@@ -49,17 +26,20 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
     private var stoppedSemaphore: DispatchSemaphore?
     private var devicesByRegistryID: [UInt64: DeviceFingerprint] = [:]
     private var registryIDByDevicePtr: [UnsafeRawPointer: UInt64] = [:]
-    private var vendorBoxesByDevicePtr: [UnsafeRawPointer: VendorReportBox] = [:]
+    private var hidppSessionsByDevicePtr: [UnsafeRawPointer: HIDPPInterfaceSession] = [:]
 
     private let onDevicesChanged: DevicesChangedHandler
     private let onRawSample: RawSampleHandler
+    private let onHIDPPSample: HIDPPSampleHandler?
 
     public init(
         onDevicesChanged: @escaping DevicesChangedHandler,
-        onRawSample: @escaping RawSampleHandler
+        onRawSample: @escaping RawSampleHandler,
+        onHIDPPSample: HIDPPSampleHandler? = nil
     ) {
         self.onDevicesChanged = onDevicesChanged
         self.onRawSample = onRawSample
+        self.onHIDPPSample = onHIDPPSample
     }
 
     deinit {
@@ -159,6 +139,30 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
                 return
             }
 
+            // Activate inside the run loop itself so stop() called right before CFRunLoopRun()
+            // can never be missed and can never leave an orphaned IOHIDManager running.
+            CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
+                guard let self else {
+                    CFRunLoopStop(rl)
+                    ready.signal()
+                    return
+                }
+                let stillActive = self.lock.withLock { self.sessionToken == myToken && self.running }
+                if stillActive {
+                    if let existingSet = IOHIDManagerCopyDevices(mgr) as? Set<IOHIDDevice> {
+                        for dev in existingSet {
+                            self.handleDeviceMatched(dev)
+                        }
+                    }
+                    startSucceeded.set(true)
+                    ready.signal()
+                } else {
+                    CFRunLoopStop(rl)
+                    startSucceeded.set(false)
+                    ready.signal()
+                }
+            }
+
             let shouldProceed: Bool = self.lock.withLock {
                 guard self.sessionToken == myToken, self.running else {
                     return false
@@ -175,16 +179,19 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
                 return
             }
 
-            // Snapshot already-connected devices immediately.
-            if let existingSet = IOHIDManagerCopyDevices(mgr) as? Set<IOHIDDevice> {
-                for dev in existingSet {
-                    self.handleDeviceMatched(dev)
-                }
-            }
-
-            startSucceeded.set(true)
-            ready.signal()
+            CFRunLoopWakeUp(rl)
             CFRunLoopRun()
+
+            let sessionsToInvalidate: [HIDPPInterfaceSession] = self.lock.withLock {
+                let sessions = Array(self.hidppSessionsByDevicePtr.values)
+                if self.sessionToken == myToken {
+                    self.hidppSessionsByDevicePtr.removeAll()
+                }
+                return sessions
+            }
+            for session in sessionsToInvalidate {
+                session.invalidate()
+            }
 
             IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
             IOHIDManagerUnscheduleFromRunLoop(mgr, rl, CFRunLoopMode.defaultMode.rawValue)
@@ -196,7 +203,7 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
                     self.running = false
                     self.devicesByRegistryID.removeAll()
                     self.registryIDByDevicePtr.removeAll()
-                    self.vendorBoxesByDevicePtr.removeAll()
+                    self.hidppSessionsByDevicePtr.removeAll()
                 }
             }
         }
@@ -345,32 +352,43 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
         let devPtr = Unmanaged.passUnretained(device).toOpaque()
         let primaryPage = Self.intProperty(device, key: kIOHIDPrimaryUsagePageKey) ?? 0
         if primaryPage >= 0xFF00 {
+            guard HIDPPInterfaceSession.isHIDPPCollection(device) else {
+                return
+            }
             let vendorID = Self.intProperty(device, key: kIOHIDVendorIDKey) ?? 0
             let productID = Self.intProperty(device, key: kIOHIDProductIDKey) ?? 0
             let locationID = UInt32(truncatingIfNeeded: Self.intProperty(device, key: kIOHIDLocationIDKey) ?? 0)
             guard vendorID != 0, productID != 0 else { return }
-            let box = VendorReportBox(
+
+            let session = HIDPPInterfaceSession(
+                device: device,
                 vendorID: vendorID,
                 productID: productID,
                 locationID: locationID,
-                monitor: self
+                resolveRegistryID: { [weak self] vid, pid, loc in
+                    guard let self else { return nil }
+                    return self.lock.withLock {
+                        Self.resolveUniqueVendorReportTarget(
+                            devices: Array(self.devicesByRegistryID.values),
+                            vendorID: vid,
+                            productID: pid,
+                            locationID: loc
+                        )
+                    }
+                },
+                onThumbWheelSample: { [weak self] sample in
+                    self?.onHIDPPSample?(sample)
+                }
             )
             let alreadyRegistered: Bool = lock.withLock {
-                if vendorBoxesByDevicePtr[UnsafeRawPointer(devPtr)] != nil {
+                if hidppSessionsByDevicePtr[UnsafeRawPointer(devPtr)] != nil {
                     return true
                 }
-                vendorBoxesByDevicePtr[UnsafeRawPointer(devPtr)] = box
+                hidppSessionsByDevicePtr[UnsafeRawPointer(devPtr)] = session
                 return false
             }
             if !alreadyRegistered {
-                let ctx = Unmanaged.passUnretained(box).toOpaque()
-                IOHIDDeviceRegisterInputReportCallback(
-                    device,
-                    box.buffer,
-                    box.capacity,
-                    hidVendorInputReportCallback,
-                    ctx
-                )
+                session.registerAndDiscover()
             }
             return
         }
@@ -388,11 +406,11 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
 
     fileprivate func handleDeviceRemoved(_ device: IOHIDDevice) {
         let devPtr = Unmanaged.passUnretained(device).toOpaque()
-        let removedVendorBox: VendorReportBox? = lock.withLock {
-            vendorBoxesByDevicePtr.removeValue(forKey: UnsafeRawPointer(devPtr))
+        let removedSession: HIDPPInterfaceSession? = lock.withLock {
+            hidppSessionsByDevicePtr.removeValue(forKey: UnsafeRawPointer(devPtr))
         }
-        if let box = removedVendorBox {
-            IOHIDDeviceRegisterInputReportCallback(device, box.buffer, 0, nil, nil)
+        if let session = removedSession {
+            session.invalidate()
             return
         }
 
@@ -433,26 +451,6 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
         guard locationID != 0 else { return nil }
         let exact = candidates.filter { $0.locationID == locationID }
         return exact.count == 1 ? exact[0].registryEntryID : nil
-    }
-
-    fileprivate func handleVendorInputReport(vendorID: Int, productID: Int, locationID: UInt32) {
-        let matchedRegID: UInt64? = lock.withLock {
-            Self.resolveUniqueVendorReportTarget(
-                devices: Array(devicesByRegistryID.values),
-                vendorID: vendorID,
-                productID: productID,
-                locationID: locationID
-            )
-        }
-        guard let matchedRegID, matchedRegID != 0 else { return }
-
-        let sample = RawHIDWheelSample(
-            timestampNs: DispatchTime.now().uptimeNanoseconds,
-            registryEntryID: matchedRegID,
-            axis: .vendorReport,
-            rawDelta: 1
-        )
-        onRawSample(sample)
     }
 
     fileprivate func handleInputValue(_ value: IOHIDValue) {
@@ -636,22 +634,4 @@ private func hidInputValueCallback(
     guard let context else { return }
     let monitor = Unmanaged<HIDDeviceMonitor>.fromOpaque(context).takeUnretainedValue()
     monitor.handleInputValue(value)
-}
-
-private func hidVendorInputReportCallback(
-    _ context: UnsafeMutableRawPointer?,
-    _ result: IOReturn,
-    _ sender: UnsafeMutableRawPointer?,
-    _ type: IOHIDReportType,
-    _ reportID: UInt32,
-    _ report: UnsafeMutablePointer<UInt8>,
-    _ reportLength: CFIndex
-) {
-    guard result == kIOReturnSuccess, reportLength > 0, let context else { return }
-    let box = Unmanaged<HIDDeviceMonitor.VendorReportBox>.fromOpaque(context).takeUnretainedValue()
-    box.monitor?.handleVendorInputReport(
-        vendorID: box.vendorID,
-        productID: box.productID,
-        locationID: box.locationID
-    )
 }

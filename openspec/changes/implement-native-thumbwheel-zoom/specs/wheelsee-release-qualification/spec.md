@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Physical feasibility before compatibility claims
-A candidate SHALL demonstrate real native full-screen magnification on MX Master 4 with safe selected-wheel attribution before final UI implementation is treated as qualified. Driver-free, Options+ and OpenLogi SHALL be assessed independently over Bluetooth and Logi Bolt.
+A candidate SHALL demonstrate real native full-screen magnification on MX Master 4 with safe selected-wheel attribution before final UI implementation is treated as qualified. Full coexistence with Logitech Options+ (via passive read-only HID++ 2.0 `0x2150` thumbwheel observation) and driver-free Logi Bolt SHALL be verified on the owner's MX Master 4; Bluetooth SHALL be tested if practical, while OpenLogi and additional mouse models are not first-release blockers and remain explicitly `NOT RUN` unless tested.
 
 #### Scenario: Qualified physical configuration
 - **WHEN** a specific combination is claimed to be supported
@@ -9,7 +9,7 @@ A candidate SHALL demonstrate real native full-screen magnification on MX Master
 
 #### Scenario: Missing or unsuccessful cell
 - **WHEN** an intended transport/driver combination is unverified or cannot prove safe attribution or native magnification
-- **THEN** the cell is recorded NOT RUN or FAIL, is not advertised as supported, and blocks first-release acceptance absent explicit maintainer-approved scope narrowing
+- **THEN** the cell is recorded NOT RUN or FAIL and is not advertised as supported
 
 ### Requirement: Automated independent safety evidence
 The code SHALL include deterministic classification and native-adapter/lifecycle tests and reproducible macOS build/CI checks, separate from attended device tests.

@@ -115,6 +115,20 @@ private func runListen(seconds: Int) {
                 sample.rawDelta
             ))
             fflush(stdout)
+        },
+        onHIDPPSample: { sample in
+            let name = deviceNames.withLock { $0[sample.registryEntryID] ?? "unknown" }
+            print(String(
+                format: "[HID++ 0x2150 t=%llu] regID=0x%llX (%@) slot=%u feat=0x%02X delta=%d state=%u",
+                sample.timestampNs / 1_000_000,
+                sample.registryEntryID,
+                name,
+                sample.deviceIndex,
+                sample.featureIndex,
+                sample.delta,
+                sample.state.rawValue
+            ))
+            fflush(stdout)
         }
     )
     let hidOK = hid.start()

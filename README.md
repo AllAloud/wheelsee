@@ -8,12 +8,13 @@ WheelSee is part of the [AllAloud](https://github.com/AllAloud) accessibility ec
 
 ## Status
 
-**Pre-release candidate (`HOLD` pending final attended physical qualification, quality/soak/VoiceOver gates, and Developer ID signing/notarization).**
+**Pre-release candidate (`HOLD` pending attended single-mouse qualification on the HID++ 2.0 `0x2150` Options+ candidate and Developer ID signing/notarization).**
 
-- **Previously attended-verified (2026-12-22 on `MacBookPro18,2` arm64, macOS `27.2.1` build `26B131`; re-qualification on hardened candidate required)**:
-  - **Logitech MX Master 4 via Logi Bolt USB Receiver (Driver-free)**: smooth native macOS full-screen Accessibility Zoom in and out via `Session Tap` (`field 55 = 28`, zero keyboard modifier injection), `directSenderID` attribution via DriverKit descendant `IOHIDEventService` (Accessibility permission only), direction/sensitivity tuning, and unambiguous automatic reconnect rebinding across USB ports.
-  - **Logitech MX Master 4 via Logi Bolt USB Receiver + Logi Options+ `3.10.1050079` — Experimental (off by default, fails open)**: Options+ strips hardware `senderID` and diverts the thumbwheel over a vendor HID interface (`0xFF00`). Because passive vendor-report observation cannot independently exclude unrelated vendor traffic or other `senderID == 0` synthetic scroll sources, WheelSee **fails open by default** and gates `boundedVendorReportCorrelation` behind an explicit **Experimental Logi Options+ Correlation** opt-in (requires **Input Monitoring**; fails open on duplicate receivers, concurrent vertical/other-device activity, or discrete synthetic scrolls; zero HID++ commands sent and zero payload bytes read).
-- **Not yet qualified (`NOT RUN / HOLD`)**: Bluetooth transport (driver-free, Options+, OpenLogi), Logi Bolt + OpenLogi, formal >= 1,000 mixed physical event count with zero unintended captures, Natural Scrolling ON/OFF matrix, active release callback p95, 10-minute idle CPU average, 1-hour mixed soak, VoiceOver/keyboard-only audit, clean install/uninstall verification, and Developer ID signing + Apple notarization/stapling. See [2026-12-23 qualification receipt](docs/qualification/2026-12-23-wheelsee-0.1.0-qualification-receipt.md) and [2026-12-22 feasibility receipt](docs/qualification/2026-12-22-mx-master-4-qualification-receipt.md).
+- **Target 0.1.0 configuration (Logitech MX Master 4 on macOS)**:
+  - **Logi Bolt USB Receiver + Logi Options+** *(mandatory 0.1.0 coexistence)*: WheelSee opens the Logitech HID++ 2.0 vendor collection nonexclusively (`kIOHIDOptionsTypeNone`), discovers the mouse's `0x2150` thumbwheel feature index via read-only `IRoot.getFeature(0x2150)` queries (zero configuration or diversion writes), and correlates decoded `0x2150` rotation notifications (signed delta, direction, and gesture state) with Options+-generated continuous horizontal scroll events. Requires **Accessibility** and **Input Monitoring** permissions while keeping all Options+ features intact.
+  - **Logi Bolt USB Receiver (Driver-free)**: uses positive hardware `directSenderID` attribution via DriverKit descendant `IOHIDEventService` (requires **Accessibility** permission only).
+  - **Not in 0.1.0 scope (`NOT RUN`)**: OpenLogi, other mouse models, and Bluetooth (unless separately qualified during the attended session).
+- See [2026-12-23 qualification receipt](docs/qualification/2026-12-23-wheelsee-0.1.0-qualification-receipt.md) and [2026-12-22 feasibility receipt](docs/qualification/2026-12-22-mx-master-4-qualification-receipt.md).
 
 ## Build, test, and package locally (macOS 13+ / Swift 5.10+)
 
