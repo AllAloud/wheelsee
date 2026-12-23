@@ -313,12 +313,9 @@ public struct CalibrationAccumulator: Sendable, Equatable {
             || scroll.scrollPhase == 1
             || scroll.scrollPhase == 2
             || scroll.scrollPhase == 4
-        let provenanceMatches: Bool = {
-            if !verifiedDriverPIDs.isEmpty {
-                return verifiedDriverPIDs.contains(scroll.sourceProcessID)
-            }
-            return scroll.sourceProcessID > 0
-        }()
+        // Strictly require an independently verified Options+ agent PID; never accept an
+        // arbitrary positive PID when verified agent discovery is empty.
+        let provenanceMatches = scroll.sourceProcessID > 0 && verifiedDriverPIDs.contains(scroll.sourceProcessID)
         if !hasDuplicateVendorProductDevices,
            scroll.isContinuous,
            isAllowedSyntheticPhase,

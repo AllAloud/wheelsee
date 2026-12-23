@@ -191,7 +191,7 @@ public final class WheelSeeController: ObservableObject {
 
         var updated = preferences
         updated.isEnabled = true
-        let verifiedDriverPID = Self.resolveVerifiedOptionsPlusAgentPIDs().first
+        let verifiedDriverPID = Self.resolveUniqueVerifiedOptionsPlusAgentPID()
         engineStorage.withLock { bundle in
             bundle.engine.updatePreferences(updated)
             _ = bundle.engine.tryAutoRebind(
@@ -595,7 +595,7 @@ public final class WheelSeeController: ObservableObject {
     private func handleDevicesChanged(_ devices: [DeviceFingerprint]) {
         let newIDs = Set(devices.map(\.registryEntryID))
         let currentOS = NativeZoomAdapter.currentOSVersionString
-        let verifiedDriverPID = Self.resolveVerifiedOptionsPlusAgentPIDs().first
+        let verifiedDriverPID = Self.resolveUniqueVerifiedOptionsPlusAgentPID()
         let rebound: Bool = engineStorage.withLock { bundle in
             let existingIDs = Set(bundle.engine.connectedDevices.keys)
             for removed in existingIDs.subtracting(newIDs) {
@@ -672,7 +672,7 @@ public final class WheelSeeController: ObservableObject {
 
     private func attemptSafeRecoveryIfEligible() {
         let currentOS = NativeZoomAdapter.currentOSVersionString
-        let verifiedDriverPID = Self.resolveVerifiedOptionsPlusAgentPIDs().first
+        let verifiedDriverPID = Self.resolveUniqueVerifiedOptionsPlusAgentPID()
         let (suspended, rebound): (Bool, Bool) = engineStorage.withLock { bundle in
             guard !bundle.engine.isSuspended else {
                 return (true, false)
@@ -710,6 +710,21 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func pollHealthAndPermissions() {
+        // Revalidate live Options+ agent provenance if the driver stopped or restarted with a new PID.
+        let activeHIDPPPID: Int32? = engineStorage.withLock { bundle in
+            guard let cal = bundle.engine.calibration,
+                  cal.attributionMode == .hidppThumbWheelCorrelation else {
+                return nil
+            }
+            return cal.verifiedDriverPID
+        }
+        if let activePID = activeHIDPPPID {
+            let livePIDs = Self.resolveVerifiedOptionsPlusAgentPIDs()
+            if livePIDs.count != 1 || !livePIDs.contains(activePID) {
+                handleInvalidation(.driverOrTopologyChanged)
+            }
+        }
+
         refreshPermissions()
         if let tap = scrollTap, tap.recordedEventCount != latencySummary.totalRecorded {
             let nextSummary = tap.latencySummary()
@@ -720,28 +735,77 @@ public final class WheelSeeController: ObservableObject {
         syncPublishedState()
     }
 
-    /// Off-hot-path helper that resolves the Unix PID(s) of a running Logitech Options+
-    /// agent (`logioptionsplus_agent`) via Darwin `proc_listallpids` + `proc_pidpath`.
+    /// Returns the single verified Logitech Options+ agent PID when unambiguous (`count == 1`),
+    /// or `nil` when not running or ambiguous (fail open).
+    nonisolated internal static func resolveUniqueVerifiedOptionsPlusAgentPID() -> Int32? {
+        let pids = resolveVerifiedOptionsPlusAgentPIDs()
+        return pids.count == 1 ? pids.first : nil
+    }
+
+    /// Verifies that an executable path belongs to the official Logitech Options+ agent
+    /// installed under `/Library/Application Support/Logitech(.localized)/LogiOptionsPlus/`.
+    nonisolated internal static func isVerifiedOptionsPlusAgentPath(_ path: String) -> Bool {
+        let allowedPrefixes = [
+            "/Library/Application Support/Logitech.localized/LogiOptionsPlus/",
+            "/Library/Application Support/Logitech/LogiOptionsPlus/"
+        ]
+        guard allowedPrefixes.contains(where: { path.hasPrefix($0) }) else {
+            return false
+        }
+        return path.hasSuffix("/logioptionsplus_agent.app/Contents/MacOS/logioptionsplus_agent")
+    }
+
+    /// Off-hot-path helper that enumerates all running PIDs via Darwin `proc_listallpids`
+    /// (which returns PID **count**, not byte count), retries on buffer truncation, and
+    /// verifies executable paths via `proc_pidpath`.
     /// Used strictly as an additional provenance check alongside genuine HID++ 0x2150
     /// thumbwheel notifications — never sufficient for attribution on its own.
-    internal static func resolveVerifiedOptionsPlusAgentPIDs() -> Set<Int32> {
-        let byteCount = proc_listallpids(nil, 0)
-        guard byteCount > 0 else { return [] }
-        let pidCount = Int(byteCount) / MemoryLayout<pid_t>.size
-        var pids = [pid_t](repeating: 0, count: pidCount + 32)
-        let filledBytes = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
-        guard filledBytes > 0 else { return [] }
-        let actualCount = Int(filledBytes) / MemoryLayout<pid_t>.size
-        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+    nonisolated public static func resolveVerifiedOptionsPlusAgentPIDs() -> Set<Int32> {
+        enumerateVerifiedOptionsPlusAgentPIDs(
+            listPIDs: { buffer, bufferBytes in
+                proc_listallpids(buffer, bufferBytes)
+            },
+            pathForPID: { pid in
+                var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+                let len = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+                guard len > 0 else { return nil }
+                return String(cString: pathBuf)
+            }
+        )
+    }
+
+    /// Deterministic, injectable core of `resolveVerifiedOptionsPlusAgentPIDs()` for unit testing
+    /// PID-count handling, truncation retries, and agents appearing late in the process table.
+    nonisolated internal static func enumerateVerifiedOptionsPlusAgentPIDs(
+        listPIDs: (_ buffer: UnsafeMutablePointer<pid_t>?, _ bufferBytes: Int32) -> Int32,
+        pathForPID: (_ pid: pid_t) -> String?
+    ) -> Set<Int32> {
+        let initialCount = listPIDs(nil, 0)
+        guard initialCount > 0 else { return [] }
+
+        var capacity = max(64, Int(initialCount) + 64)
+        var pids: [pid_t] = []
+        var actualCount = 0
+
+        for _ in 0..<3 {
+            pids = [pid_t](repeating: 0, count: capacity)
+            let byteSize = Int32(clamping: capacity * MemoryLayout<pid_t>.size)
+            let count = Int(listPIDs(&pids, byteSize))
+            if count <= 0 {
+                return []
+            }
+            actualCount = min(count, capacity)
+            if count < capacity {
+                break
+            }
+            capacity *= 2
+        }
+
         var verified: Set<Int32> = []
         for i in 0..<actualCount {
             let pid = pids[i]
-            guard pid > 0 else { continue }
-            let len = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
-            guard len > 0 else { continue }
-            let path = String(cString: pathBuf)
-            if path.hasSuffix("/logioptionsplus_agent")
-                && path.contains("/Library/Application Support/Logitech") {
+            guard pid > 0, let path = pathForPID(pid) else { continue }
+            if isVerifiedOptionsPlusAgentPath(path) {
                 verified.insert(pid)
             }
         }

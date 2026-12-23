@@ -55,6 +55,8 @@ private func runCheckEnv() {
     print("Input Monitoring:       \(perms.inputMonitoringGranted)")
     print("SPI field55->28 check:  \(zoomSelfCheck) (in-memory only; NOT proof of visual zoom)")
     print("Sender ID dlsym bridge: \(senderBridge)")
+    let verifiedOptionsPIDs = WheelSeeController.resolveVerifiedOptionsPlusAgentPIDs().sorted()
+    print("Options+ verified PIDs: \(verifiedOptionsPIDs)")
 
     let hid = HIDDeviceMonitor(onDevicesChanged: { _ in }, onRawSample: { _ in })
     let started = hid.start()

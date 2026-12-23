@@ -308,6 +308,105 @@ final class WheelSeeMacOSTests: XCTestCase {
         XCTAssertNotNil(inFlightResult, "In-flight callback stopped mid-classification must pass event through untouched")
         XCTAssertFalse(emitted.get(), "Stopped generation must never emit a zoom event")
         XCTAssertFalse(inFlightTap.isRunning)
+
+        // 6. Serialized emit/stop boundary: if stop() races while an emit is executing inside
+        //    the generation lock, stop() waits until emit finishes, the emitted event IS consumed
+        //    (never emitted AND passed through), and any subsequent callback neither emits nor consumes.
+        let enteredEmit = DispatchSemaphore(value: 0)
+        let boundaryEmitCount = LockedBox(0)
+        let boundaryTap = ScrollEventTap(
+            mode: .active,
+            classifyHandler: { _ in
+                .emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: 4, fixedPtDelta: 4.0))
+            },
+            tapDisabledHandler: { _ in false },
+            emitFailureHandler: { _ in }
+        )
+        boundaryTap.emitOverrideForTesting = { _ in
+            boundaryEmitCount.withLock { $0 += 1 }
+            enteredEmit.signal()
+            Thread.sleep(forTimeInterval: 0.04)
+            return .ok
+        }
+        boundaryTap.forceRunningStateForTesting(generation: 9)
+
+        let stopDone = expectation(description: "stop completes after in-flight serialized emit")
+        DispatchQueue.global(qos: .userInitiated).async {
+            enteredEmit.wait()
+            boundaryTap.stop()
+            stopDone.fulfill()
+        }
+        let firstOutcome = boundaryTap.handleTapEvent(
+            generation: 9,
+            proxy: nil,
+            type: .scrollWheel,
+            event: syntheticScroll
+        )
+        wait(for: [stopDone], timeout: 2.0)
+        XCTAssertNil(firstOutcome, "Event emitted while generation was valid must be consumed, never also passed through")
+        XCTAssertEqual(boundaryEmitCount.get(), 1)
+        XCTAssertFalse(boundaryTap.isRunning)
+
+        let afterStopOutcome = boundaryTap.handleTapEvent(
+            generation: 9,
+            proxy: nil,
+            type: .scrollWheel,
+            event: syntheticScroll
+        )
+        XCTAssertNotNil(afterStopOutcome, "Callback after stop() must pass through untouched")
+        XCTAssertEqual(boundaryEmitCount.get(), 1, "Stopped generation must never emit again")
+    }
+
+    @MainActor
+    func testOptionsPlusAgentEnumerationHandlesPIDCountLateAgentTruncationAndSpoofedPath() {
+        // 1. 500 running PIDs with the real Logitech Options+ agent at index 495 (well past 500/4=125)
+        //    and a spoofed /tmp path that must be rejected.
+        let allPIDs: [pid_t] = (1...500).map { pid_t(10_000 + $0) }
+        let lateAgentPID: pid_t = allPIDs[495]
+        let spoofedPID: pid_t = allPIDs[10]
+
+        let found = WheelSeeController.enumerateVerifiedOptionsPlusAgentPIDs(
+            listPIDs: { buf, bufBytes in
+                guard let buf else { return Int32(allPIDs.count) }
+                let cap = Int(bufBytes) / MemoryLayout<pid_t>.size
+                let toCopy = min(allPIDs.count, cap)
+                for i in 0..<toCopy { buf[i] = allPIDs[i] }
+                return Int32(toCopy)
+            },
+            pathForPID: { pid in
+                if pid == lateAgentPID {
+                    return "/Library/Application Support/Logitech.localized/LogiOptionsPlus/logioptionsplus_agent.app/Contents/MacOS/logioptionsplus_agent"
+                }
+                if pid == spoofedPID {
+                    return "/tmp/Library/Application Support/Logitech.localized/LogiOptionsPlus/logioptionsplus_agent.app/Contents/MacOS/logioptionsplus_agent"
+                }
+                return "/usr/sbin/some_daemon"
+            }
+        )
+        XCTAssertEqual(found, [lateAgentPID])
+
+        // 2. Truncation retry: initial count reports 100 (so first buffer is 164), process table
+        //    grows to 260 PIDs with the agent at index 250 -> retry doubles buffer and finds it!
+        let grownPIDs: [pid_t] = (1...260).map { pid_t(20_000 + $0) }
+        let grownAgentPID: pid_t = grownPIDs[250]
+        var listCalls = 0
+        let foundAfterRetry = WheelSeeController.enumerateVerifiedOptionsPlusAgentPIDs(
+            listPIDs: { buf, bufBytes in
+                guard let buf else { return 100 }
+                listCalls += 1
+                let cap = Int(bufBytes) / MemoryLayout<pid_t>.size
+                let toCopy = min(grownPIDs.count, cap)
+                for i in 0..<toCopy { buf[i] = grownPIDs[i] }
+                return Int32(toCopy)
+            },
+            pathForPID: { pid in
+                pid == grownAgentPID
+                    ? "/Library/Application Support/Logitech/LogiOptionsPlus/logioptionsplus_agent.app/Contents/MacOS/logioptionsplus_agent"
+                    : "/usr/bin/other"
+            }
+        )
+        XCTAssertGreaterThanOrEqual(listCalls, 2)
+        XCTAssertEqual(foundAfterRetry, [grownAgentPID])
     }
 
     func testHIDDeviceMonitorStopRestartGenerationIsolation() {

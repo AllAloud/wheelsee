@@ -1058,8 +1058,48 @@ final class WheelSeeCoreTests: XCTestCase {
 
         // 6. Auto-rebind MUST refuse Options+ HID++ correlation when duplicate receivers exist.
         engine.invalidate(reason: .systemWake)
-        XCTAssertFalse(engine.tryAutoRebind(nowUptimeNs: 1_600_000_000))
+        XCTAssertFalse(engine.tryAutoRebind(nowUptimeNs: 1_600_000_000, verifiedDriverPID: 43504))
         XCTAssertFalse(engine.operationalState.isActive)
+
+        // 7. Empty verified agent discovery during calibration MUST fail open (never accept arbitrary PID).
+        var emptyDiscoveryAcc = CalibrationAccumulator(targetDevice: boltA, verifiedDriverPIDs: [])
+        emptyDiscoveryAcc.observe(
+            scroll: ScrollEventSnapshot(timestampNs: 2_000_000_000, senderID: 0, sourceProcessID: 43504, isContinuous: true, scrollPhase: 1, pointAxis2: 5),
+            recentHIDSamples: [],
+            recentHIDPPSamples: [HIDPPThumbWheelSample(timestampNs: 1_995_000_000, registryEntryID: boltA.registryEntryID, deviceIndex: 1, featureIndex: 0x0E, delta: 5, state: .began)]
+        )
+        emptyDiscoveryAcc.observe(
+            scroll: ScrollEventSnapshot(timestampNs: 2_010_000_000, senderID: 0, sourceProcessID: 43504, isContinuous: true, scrollPhase: 2, pointAxis2: 5),
+            recentHIDSamples: [],
+            recentHIDPPSamples: [HIDPPThumbWheelSample(timestampNs: 2_005_000_000, registryEntryID: boltA.registryEntryID, deviceIndex: 1, featureIndex: 0x0E, delta: 5, state: .changed)]
+        )
+        XCTAssertEqual(emptyDiscoveryAcc.hidppThumbWheelMatches, 0)
+        XCTAssertNil(emptyDiscoveryAcc.buildProposedCalibration(nativeZoomVerified: true, nowUptimeNs: 2_020_000_000))
+
+        // 8. Auto-rebind MUST NOT fall back to a stale saved PID when live verifiedDriverPID is nil,
+        //    and after driver restart (new PID 55000), old PID 43504 fails open while new PID succeeds.
+        engine.unregisterDevice(registryEntryID: boltB.registryEntryID)
+        XCTAssertFalse(engine.tryAutoRebind(nowUptimeNs: 2_100_000_000, verifiedDriverPID: nil))
+        XCTAssertFalse(engine.operationalState.isActive)
+
+        XCTAssertTrue(engine.tryAutoRebind(nowUptimeNs: 2_200_000_000, verifiedDriverPID: 55000))
+        XCTAssertTrue(engine.operationalState.isActive)
+        engine.recordHIDPPThumbWheelSample(HIDPPThumbWheelSample(
+            timestampNs: 2_210_000_000,
+            registryEntryID: boltA.registryEntryID,
+            deviceIndex: 1,
+            featureIndex: 0x0E,
+            delta: 4,
+            state: .began
+        ))
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(timestampNs: 2_215_000_000, senderID: 0, sourceProcessID: 43504, isContinuous: true, scrollPhase: 1, pointAxis2: 5)),
+            .passThrough(.hidCorrelationSourceProcessMismatch)
+        )
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(timestampNs: 2_218_000_000, senderID: 0, sourceProcessID: 55000, isContinuous: true, scrollPhase: 1, pointAxis2: 5)),
+            .emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: 5, fixedPtDelta: 5.0))
+        )
     }
 
     func testSleepAndSessionInactiveSuspensionPreventsPrematureRebindUntilActive() {

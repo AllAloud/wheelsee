@@ -340,13 +340,12 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         case .directSenderID:
             break
         case .hidppThumbWheelCorrelation:
+            // Require a freshly verified live driver PID (never fall back to a stale saved PID).
             guard permissions.inputMonitoringGranted,
                   saved.hidppDeviceIndex != nil,
-                  saved.hidppFeatureIndex != nil else {
-                return false
-            }
-            let candidatePID = verifiedDriverPID ?? saved.verifiedDriverPID
-            guard let pid = candidatePID, pid > 0 else {
+                  saved.hidppFeatureIndex != nil,
+                  let pid = verifiedDriverPID,
+                  pid > 0 else {
                 return false
             }
             resolvedDriverPID = pid
