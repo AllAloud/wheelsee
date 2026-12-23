@@ -15,7 +15,7 @@ Primary: low-vision macOS users who rely on native Accessibility Zoom and have a
 - Selected-device thumbwheel to continuous native system zoom.
 - Positive identification, explicit activation/calibration and accessible status.
 - Enable/disable, direction and sensitivity, optional start at login.
-- Qualify MX Master 4 over Bluetooth and Logi Bolt; test driver-free, Options+ and OpenLogi separately. Verify actual combinations, publish the support matrix and leave untested configurations unclaimed.
+- Qualify MX Master 4 over Logi Bolt with and without Options+. Bluetooth is optional, and OpenLogi and other mouse models are not first-release blockers. Verify actual combinations, publish the support matrix and leave untested configurations unclaimed.
 - Local, offline, no account, no ads, no paid dependency. MIT; GitHub release distribution after qualification.
 
 Out of scope: arbitrary button/key remapping; ordinary vertical wheel control; app-level pinch or Command +/-; own magnifier/overlay; keyboard shortcut replacement; smooth-scrolling engine; proprietary driver or exclusive HID++ control; Windows/Linux; analytics; automatic updates; domain/website; broad marketing campaign. Additional devices only after independent compatibility evidence.
@@ -26,4 +26,4 @@ Success is native zoom that is as intuitively controllable as physical modifier+
 
 ## Release strategy
 
-Initially source and transparent planning; then a hardware-qualified preview and signed/notarized GitHub release if signing identity is available. Do not present ad hoc local builds as a normal distributable release. App Store is not a target because the candidate native event mechanism is private. A short, accessible README and optional demonstration are sufficient. Any public outreach must be individually approved; no automated promotional comments.
+Initially source and transparent planning, followed by hardware-qualified GitHub releases with separate Apple Silicon and Intel archives and SHA-256 checksums. The owner accepts free ad-hoc-signed, unnotarized distribution for 0.1.0 without a paid Apple Developer account. Document Gatekeeper limitations and source-build instructions. Optional Developer ID signing and notarization may be added later. Never advise disabling macOS security globally. App Store is not a target because the candidate native event mechanism is private. A short, accessible README and optional demonstration are sufficient. Any public outreach must be individually approved; no automated promotional comments.
