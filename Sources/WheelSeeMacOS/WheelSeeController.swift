@@ -130,11 +130,13 @@ public final class WheelSeeController: ObservableObject {
         }
 
         if permissionTimer == nil {
-            permissionTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            let timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.pollHealthAndPermissions()
                 }
             }
+            timer.tolerance = 1.0
+            permissionTimer = timer
         }
     }
 
@@ -301,6 +303,7 @@ public final class WheelSeeController: ObservableObject {
     public func beginCalibration(for device: DeviceFingerprint) {
         refreshPermissions()
         refreshConnectedDevicesIfNeeded()
+        hidMonitor?.rediscoverHIDPPFeatures()
         guard permissions.accessibilityGranted else {
             calibrationProgress.statusMessage = "Grant Accessibility permission first."
             return
@@ -472,9 +475,8 @@ public final class WheelSeeController: ObservableObject {
             syncPublishedState()
             return
         }
-        // If Input Monitoring transitioned from denied -> granted while running, restart the
-        // nonexclusive HID monitor so macOS begins delivering raw HID & HID++ 0x2150 samples immediately.
-        if !previouslyHadIM && perms.inputMonitoringGranted, let existingHID = hidMonitor {
+        // Ensure nonexclusive HID monitoring is live whenever Input Monitoring is granted.
+        if perms.inputMonitoringGranted, let existingHID = hidMonitor, (!previouslyHadIM || !existingHID.isLiveHIDMonitoring) {
             existingHID.stop()
             _ = existingHID.start()
             handleDevicesChanged(existingHID.currentDevices())
@@ -485,7 +487,10 @@ public final class WheelSeeController: ObservableObject {
             scrollTap?.stop()
             scrollTap = nil
         } else if perms.isAuthorizedForActiveTap && !calibrationProgress.isCapturing {
-            attemptSafeRecoveryIfEligible()
+            let alreadyHealthy = operationalState.isActive && (scrollTap?.isRunning ?? false)
+            if !alreadyHealthy {
+                attemptSafeRecoveryIfEligible()
+            }
         }
         syncPublishedState()
     }
@@ -686,8 +691,11 @@ public final class WheelSeeController: ObservableObject {
 
     private func pollHealthAndPermissions() {
         refreshPermissions()
-        if let tap = scrollTap {
-            latencySummary = tap.latencySummary()
+        if let tap = scrollTap, tap.recordedEventCount != latencySummary.totalRecorded {
+            let nextSummary = tap.latencySummary()
+            if nextSummary != latencySummary {
+                latencySummary = nextSummary
+            }
         }
         syncPublishedState()
     }
@@ -702,10 +710,10 @@ public final class WheelSeeController: ObservableObject {
                 bundle.engine.counters
             )
         }
-        operationalState = snap.0
-        permissions = snap.1
-        preferences = snap.2
-        activeCalibration = snap.3
-        counters = snap.4
+        if operationalState != snap.0 { operationalState = snap.0 }
+        if permissions != snap.1 { permissions = snap.1 }
+        if preferences != snap.2 { preferences = snap.2 }
+        if activeCalibration != snap.3 { activeCalibration = snap.3 }
+        if counters != snap.4 { counters = snap.4 }
     }
 }

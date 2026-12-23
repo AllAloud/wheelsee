@@ -52,6 +52,17 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
         lock.withLock { running && runLoop != nil }
     }
 
+    /// Re-runs read-only HID++ `IRoot.getFeature(0x2150)` discovery for any unmapped slots
+    /// (for example, if a wireless mouse was asleep when WheelSee launched).
+    public func rediscoverHIDPPFeatures() {
+        let sessions: [HIDPPInterfaceSession] = lock.withLock {
+            Array(hidppSessionsByDevicePtr.values)
+        }
+        for session in sessions {
+            session.rediscoverUnmappedSlots()
+        }
+    }
+
     public func currentDevices() -> [DeviceFingerprint] {
         lock.withLock {
             devicesByRegistryID.values.sorted { lhs, rhs in

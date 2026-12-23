@@ -101,6 +101,10 @@ public final class ScrollEventTap: @unchecked Sendable {
         lock.withLock { histogram.summary() }
     }
 
+    public var recordedEventCount: UInt64 {
+        lock.withLock { histogram.totalRecorded }
+    }
+
     public func resetLatencyHistogram() {
         lock.withLock { histogram.reset() }
     }

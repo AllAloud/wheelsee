@@ -46,6 +46,8 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
     private var nextSoftwareID: UInt8 = HIDPPPacket.softwareIDRange.lowerBound
     /// Dynamically discovered map of `deviceIndex -> 0x2150 featureIndex`.
     private var thumbWheelFeatureBySlot: [UInt8: UInt8] = [:]
+    /// Per-slot throttle timestamp (uptime ns) for lazy discovery retries when a mouse wakes up.
+    private var lastDiscoveryAttemptNsBySlot: [UInt8: UInt64] = [:]
     private var active = true
 
     private let resolveRegistryID: @Sendable (Int, Int, UInt32) -> UInt64?
@@ -105,12 +107,17 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
         let pendingToWake: PendingDiscovery? = lock.withLock {
             active = false
             thumbWheelFeatureBySlot.removeAll()
+            lastDiscoveryAttemptNsBySlot.removeAll()
             let p = pendingDiscovery
             pendingDiscovery = nil
             return p
         }
         pendingToWake?.semaphore.signal()
         IOHIDDeviceRegisterInputReportCallback(device, buffer, 0, nil, nil)
+    }
+
+    func rediscoverUnmappedSlots() {
+        triggerDiscovery(slots: isReceiver ? [1, 2, 3, 4, 5, 6] : [0xFF, 1, 2, 3, 4, 5, 6])
     }
 
     func triggerDiscovery(slots: [UInt8]) {
@@ -121,7 +128,8 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
                 if self.lock.withLock({ self.thumbWheelFeatureBySlot[slot] != nil }) {
                     continue
                 }
-                if let featureIndex = self.queryThumbWheelFeatureIndexReadOnly(deviceIndex: slot, timeout: 0.45) {
+                // First wireless reply behind a Bolt receiver can take ~1s if the mouse just woke.
+                if let featureIndex = self.queryThumbWheelFeatureIndexReadOnly(deviceIndex: slot, timeout: 1.2) {
                     self.lock.withLock {
                         if self.active {
                             self.thumbWheelFeatureBySlot[slot] = featureIndex
@@ -220,17 +228,35 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
 
         // 3. Strictly decode ONLY genuine 0x2150 thumbwheel notifications (softwareID == 0,
         //    function == 0) for a dynamically discovered (deviceIndex, featureIndex) pair.
-        //    All unrelated vendor traffic (battery, buttons, haptics, keyboards, replies) is ignored.
+        //    If a device-pushed notification arrives from a slot not yet mapped (e.g., mouse
+        //    was asleep at launch), trigger a throttled read-only IRoot.getFeature(0x2150) query.
         let expectedFeatureIndex: UInt8? = lock.withLock {
             guard active else { return nil }
             return thumbWheelFeatureBySlot[packet.deviceIndex]
         }
-        guard let expectedFeatureIndex,
-              let report = HIDPPThumbWheelReport(
-                packet: packet,
-                expectedDeviceIndex: packet.deviceIndex,
-                expectedFeatureIndex: expectedFeatureIndex
-              ) else {
+        guard let expectedFeatureIndex else {
+            if packet.softwareID == 0 && packet.function == 0 && packet.deviceIndex != 0 {
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let shouldRetry: Bool = lock.withLock {
+                    guard active else { return false }
+                    let last = lastDiscoveryAttemptNsBySlot[packet.deviceIndex] ?? 0
+                    if nowNs &- last >= 3_000_000_000 {
+                        lastDiscoveryAttemptNsBySlot[packet.deviceIndex] = nowNs
+                        return true
+                    }
+                    return false
+                }
+                if shouldRetry {
+                    triggerDiscovery(slots: [packet.deviceIndex])
+                }
+            }
+            return
+        }
+        guard let report = HIDPPThumbWheelReport(
+            packet: packet,
+            expectedDeviceIndex: packet.deviceIndex,
+            expectedFeatureIndex: expectedFeatureIndex
+        ) else {
             return
         }
 

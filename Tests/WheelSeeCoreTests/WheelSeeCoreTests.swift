@@ -573,6 +573,38 @@ final class WheelSeeCoreTests: XCTestCase {
             recentHIDSamples: [],
             recentHIDPPSamples: [hidpp1, hidpp2]
         )
+        // Reversal-overlap frame + post-end drain frame during calibration should still succeed (>= 75% majority).
+        let hidpp3 = HIDPPThumbWheelSample(
+            timestampNs: 132_000_000,
+            registryEntryID: boltDevice.registryEntryID,
+            deviceIndex: 1,
+            featureIndex: 0x0E,
+            delta: 4,
+            state: .changed
+        )
+        let hidpp4 = HIDPPThumbWheelSample(
+            timestampNs: 135_000_000,
+            registryEntryID: boltDevice.registryEntryID,
+            deviceIndex: 1,
+            featureIndex: 0x0E,
+            delta: -3,
+            state: .changed
+        )
+        acc.observe(
+            scroll: ScrollEventSnapshot(timestampNs: 134_000_000, senderID: 0, isContinuous: true, scrollPhase: 2, pointAxis2: -4),
+            recentHIDSamples: [],
+            recentHIDPPSamples: [hidpp1, hidpp2, hidpp3]
+        )
+        acc.observe(
+            scroll: ScrollEventSnapshot(timestampNs: 136_000_000, senderID: 0, isContinuous: true, scrollPhase: 2, pointAxis2: -2),
+            recentHIDSamples: [],
+            recentHIDPPSamples: [hidpp1, hidpp2, hidpp3, hidpp4]
+        )
+        acc.observe(
+            scroll: ScrollEventSnapshot(timestampNs: 138_000_000, senderID: 0, isContinuous: true, scrollPhase: 2, pointAxis2: 3),
+            recentHIDSamples: [],
+            recentHIDPPSamples: [hidpp1, hidpp2, hidpp3, hidpp4]
+        )
 
         guard let cal = acc.buildProposedCalibration(nativeZoomVerified: true, nowUptimeNs: 140_000_000) else {
             return XCTFail("Expected hidppThumbWheelCorrelation calibration for Options+ Bolt")

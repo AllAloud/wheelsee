@@ -300,7 +300,8 @@ public struct CalibrationAccumulator: Sendable, Equatable {
 
         // 2. Qualified Logi Options+ coexistence: match continuous sender-0 horizontal scroll
         //    against a genuine decoded HID++ 2.0 `0x2150` thumbwheel rotation notification
-        //    for the selected device (never generic vendor reports).
+        //    for the selected device (never generic vendor reports), including Options+'s
+        //    short post-end interpolation drain after `state == .ended`.
         let isAllowedSyntheticPhase = scroll.scrollPhase == 0
             || scroll.scrollPhase == 1
             || scroll.scrollPhase == 2
@@ -311,9 +312,8 @@ public struct CalibrationAccumulator: Sendable, Equatable {
            let sample = recentHIDPPSamples.last(where: { sample in
                sample.registryEntryID == targetDevice.registryEntryID
                    && sample.delta != 0
-                   && sample.state.isActiveGesture
                    && scroll.timestampNs >= sample.timestampNs
-                   && (scroll.timestampNs - sample.timestampNs) <= hidppCorrelationWindowNs
+                   && (scroll.timestampNs - sample.timestampNs) <= (hidppCorrelationWindowNs + 65_000_000)
            }),
            let auth = DeltaNormalizer.authoritativeHorizontalDelta(from: scroll) {
             // Ensure all observed 0x2150 notifications come from one consistent (deviceIndex, featureIndex).
@@ -335,9 +335,13 @@ public struct CalibrationAccumulator: Sendable, Equatable {
             return
         }
 
-        // Ignore trailing gesture-end frames (phase == 4) after 0x2150 reports have already
-        // matched cleanly; genuine foreign-device conflicts are caught above.
+        // Ignore unmatched trailing gesture-end frames (phase == 4) or initial frames arriving
+        // before lazy HID++ discovery completes; genuine foreign-device, vertical-wheel,
+        // duplicate-receiver, and sign conflicts are caught and counted as ambiguous above.
         if scroll.scrollPhase == 4 && hidppThumbWheelMatches > 0 {
+            return
+        }
+        if hidppThumbWheelMatches == 0 && !hasDuplicateVendorProductDevices && scroll.isContinuous && isAllowedSyntheticPhase {
             return
         }
 
@@ -393,8 +397,12 @@ public struct CalibrationAccumulator: Sendable, Equatable {
            ambiguousEvents == 0,
            let devIdx = discoveredHIDPPDeviceIndex,
            let featIdx = discoveredHIDPPFeatureIndex {
-            // Require consistent sign during calibration (either all same or all opposite).
-            guard hidppSameSignCount == 0 || hidppOppositeSignCount == 0 else {
+            // Require clear majority sign agreement (>= 75%) so a single Options+ smoothing
+            // frame overlapping a direction reversal during calibration doesn't block setup,
+            // while uncorrelated 50/50 noise is still rejected.
+            let totalSignSamples = hidppSameSignCount + hidppOppositeSignCount
+            let dominantSignSamples = max(hidppSameSignCount, hidppOppositeSignCount)
+            guard totalSignSamples >= minimumSamples, dominantSignSamples * 4 >= totalSignSamples * 3 else {
                 return nil
             }
             let sign = hidppSameSignCount >= hidppOppositeSignCount ? 1 : -1
