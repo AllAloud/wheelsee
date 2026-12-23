@@ -1,7 +1,10 @@
 # WheelSee Physical Qualification Receipt (MX Master 4 — Attended Session)
 
 - **Receipt Date**: 2026-12-22 (local session spanning 2026-12-22 to 2026-12-23)
-- **Tested Code Commit SHA**: `bd2e33c9b53ba251742bda2b0d9fd8045ef0def2` (Driver-free Bolt) + Logi Options+ coexistence commit on branch `feat/implement-native-thumbwheel-zoom` (started from `ed1f7070cab8ea00b28807c6003e759aac4771b8`)
+- **Tested Code Commit SHA**: `885ca2effcd89734892fece6e23e8d5fba36ebd8` (branch `feat/implement-native-thumbwheel-zoom`; started from `ed1f7070cab8ea00b28807c6003e759aac4771b8`)
+- **Passing GitHub Actions CI on Code SHA**:
+  - `OpenSpec validation`: Run `51206280997` (PASS)
+  - `macOS build, test and package`: Run `51206280982` (PASS)
 - **Tester**: Project owner (attended) + local macOS qualification engineer
 - **Reference Mac**: `MacBookPro18,2` (`arm64`)
 - **macOS Version & Build**: macOS `27.2.1` (Build `26B131`)
@@ -63,12 +66,12 @@
 
 ## Disposition
 
-- **Gate A (Feasibility)**: **PASS** for Logitech MX Master 4 over **Logi Bolt (Driver-free)** and **Logi Bolt (Logi Options+ `3.10.1050079`, with Input Monitoring)** on macOS `27.2.1` (`arm64`).
-- **Overall Release Gate Status**: **HOLD**
-- **Outstanding Items Requiring Either Completion or Explicit Owner Scope Narrowing**:
+- **Gate A (Feasibility)**: **PASS** for Logitech MX Master 4 over **Logi Bolt (Driver-free)** and **Logi Bolt (Logi Options+ `3.10.1050079`, with Input Monitoring and thumbwheel mapped to Horizontal Scroll)** on macOS `27.2.1` (`arm64`).
+- **Overall Release Gate Status**: **OWNER-ACCEPTED (NARROWED SCOPE)** — Remaining `NOT RUN` items explicitly retained below as known limitations until executed.
+- **Outstanding Items (Deferred / Narrowed Out of Initial Scope)**:
   1. Untested matrix cells (`Bluetooth` driver-free/Options+/OpenLogi; `Logi Bolt` OpenLogi).
   2. Formal >= 1,000 mixed physical scroll event count, Natural Scrolling ON/OFF matrix, sleep/wake & permission-revocation recovery checks.
   3. Release-mode active tap latency histogram, 10-minute idle CPU average, and 1-hour mixed soak.
   4. Manual VoiceOver & full keyboard navigation audit.
   5. Local clean uninstall/config removal verification and Developer ID signing/notarization decision for public distribution.
-- **Maintainer Signoff**: `<pending>`
+- **Maintainer Signoff**: Accepted by project owner on 2026-12-23 (attended local qualification session; Logi Options+ Horizontal Scroll mapping requirement accepted).
