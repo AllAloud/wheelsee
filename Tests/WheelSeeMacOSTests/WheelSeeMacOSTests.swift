@@ -280,5 +280,56 @@ final class WheelSeeMacOSTests: XCTestCase {
         XCTAssertNotNil(returned)
         XCTAssertFalse(classifyInvoked.get())
         XCTAssertFalse(staleTap.isCurrentRunningGeneration(0))
+
+        // 5. In-flight callback interrupted by stop() mid-classification MUST NOT emit or consume!
+        let emitted = LockedBox(false)
+        let inFlightTapBox = LockedBox<ScrollEventTap?>(nil)
+        let inFlightTap = ScrollEventTap(
+            mode: .active,
+            classifyHandler: { _ in
+                inFlightTapBox.get()?.stop()
+                return .emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: 5, fixedPtDelta: 5.0))
+            },
+            tapDisabledHandler: { _ in false },
+            emitFailureHandler: { _ in }
+        )
+        inFlightTapBox.set(inFlightTap)
+        inFlightTap.emitOverrideForTesting = { _ in
+            emitted.set(true)
+            return .ok
+        }
+        inFlightTap.forceRunningStateForTesting(generation: 7)
+        let inFlightResult = inFlightTap.handleTapEvent(
+            generation: 7,
+            proxy: nil,
+            type: .scrollWheel,
+            event: syntheticScroll
+        )
+        XCTAssertNotNil(inFlightResult, "In-flight callback stopped mid-classification must pass event through untouched")
+        XCTAssertFalse(emitted.get(), "Stopped generation must never emit a zoom event")
+        XCTAssertFalse(inFlightTap.isRunning)
+    }
+
+    func testHIDDeviceMonitorStopRestartGenerationIsolation() {
+        let monitor = HIDDeviceMonitor(
+            onDevicesChanged: { _ in },
+            onRawSample: { _ in },
+            onHIDPPSample: { _ in },
+            onHIDPPSlotLinkChanged: { _, _, _ in }
+        )
+        let gen0 = monitor.currentGenerationForTesting
+        monitor.stop()
+        let gen1 = monitor.currentGenerationForTesting
+        XCTAssertGreaterThan(gen1, gen0)
+        XCTAssertFalse(monitor.isLiveHIDMonitoring)
+
+        // Rapid stop/restart cycles must advance generation cleanly and leave no live session after stop.
+        _ = monitor.start()
+        let gen2 = monitor.currentGenerationForTesting
+        XCTAssertGreaterThan(gen2, gen1)
+        monitor.stop()
+        XCTAssertFalse(monitor.isLiveHIDMonitoring)
+        let gen3 = monitor.currentGenerationForTesting
+        XCTAssertGreaterThan(gen3, gen2)
     }
 }

@@ -145,6 +145,10 @@ public struct SelectedDeviceCalibration: Codable, Sendable, Equatable {
     public let hidppDeviceIndex: UInt8?
     /// Dynamically discovered HID++ 2.0 `0x2150` feature index (for `hidppThumbWheelCorrelation`).
     public let hidppFeatureIndex: UInt8?
+    /// Verified live driver Unix PID observed during calibration/rebind for `hidppThumbWheelCorrelation`
+    /// (used strictly as an additional provenance filter alongside genuine `0x2150` evidence;
+    /// never persisted across relaunches and never sufficient on its own).
+    public let verifiedDriverPID: Int32?
     /// Whether the user confirmed actual native full-screen magnification worked on this setup.
     public let nativeZoomVerified: Bool
     public let calibratedAtUptimeNs: UInt64
@@ -167,6 +171,7 @@ public struct SelectedDeviceCalibration: Codable, Sendable, Equatable {
         hidToEventSign: Int = 1,
         hidppDeviceIndex: UInt8? = nil,
         hidppFeatureIndex: UInt8? = nil,
+        verifiedDriverPID: Int32? = nil,
         nativeZoomVerified: Bool,
         calibratedAtUptimeNs: UInt64,
         postDestination: ZoomPostDestination = .session,
@@ -189,6 +194,7 @@ public struct SelectedDeviceCalibration: Codable, Sendable, Equatable {
         self.hidToEventSign = hidToEventSign >= 0 ? 1 : -1
         self.hidppDeviceIndex = hidppDeviceIndex
         self.hidppFeatureIndex = hidppFeatureIndex
+        self.verifiedDriverPID = (verifiedDriverPID ?? 0) > 0 ? verifiedDriverPID : nil
         self.nativeZoomVerified = nativeZoomVerified
         self.calibratedAtUptimeNs = calibratedAtUptimeNs
         self.postDestination = postDestination
@@ -236,6 +242,7 @@ public struct SelectedDeviceCalibration: Codable, Sendable, Equatable {
         self.hidToEventSign = rawSign >= 0 ? 1 : -1
         self.hidppDeviceIndex = try c.decodeIfPresent(UInt8.self, forKey: .hidppDeviceIndex)
         self.hidppFeatureIndex = try c.decodeIfPresent(UInt8.self, forKey: .hidppFeatureIndex)
+        self.verifiedDriverPID = nil
         self.nativeZoomVerified = try c.decode(Bool.self, forKey: .nativeZoomVerified)
         self.calibratedAtUptimeNs = try c.decode(UInt64.self, forKey: .calibratedAtUptimeNs)
         self.postDestination = try c.decodeIfPresent(ZoomPostDestination.self, forKey: .postDestination) ?? .session

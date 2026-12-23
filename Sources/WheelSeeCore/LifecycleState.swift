@@ -207,19 +207,26 @@ public struct CalibrationAccumulator: Sendable, Equatable {
     public private(set) var hidppOppositeSignCount: Int = 0
     public private(set) var discoveredHIDPPDeviceIndex: UInt8?
     public private(set) var discoveredHIDPPFeatureIndex: UInt8?
+    /// Verified live driver PID observed on correlated Options+ events (optional extra provenance filter).
+    public private(set) var observedDriverPID: Int32?
     public private(set) var ambiguousEvents: Int = 0
     private var preDiscoveryGraceCount: Int = 0
+    /// Optional set of live verified Options+ agent PIDs (populated off the hot path on macOS).
+    /// When non-empty, `hidppThumbWheelCorrelation` requires `scroll.sourceProcessID` to match.
+    public let verifiedDriverPIDs: Set<Int32>
     public let correlationWindowNs: UInt64
     public let hidppCorrelationWindowNs: UInt64
 
     public init(
         targetDevice: DeviceFingerprint,
         hasDuplicateVendorProductDevices: Bool = false,
+        verifiedDriverPIDs: Set<Int32> = [],
         correlationWindowNs: UInt64 = 25_000_000,
         hidppCorrelationWindowNs: UInt64 = 120_000_000
     ) {
         self.targetDevice = targetDevice
         self.hasDuplicateVendorProductDevices = hasDuplicateVendorProductDevices
+        self.verifiedDriverPIDs = verifiedDriverPIDs
         self.correlationWindowNs = correlationWindowNs
         self.hidppCorrelationWindowNs = hidppCorrelationWindowNs
     }
@@ -301,15 +308,21 @@ public struct CalibrationAccumulator: Sendable, Equatable {
 
         // 2. Qualified Logi Options+ coexistence: match continuous sender-0 horizontal scroll
         //    against a genuine decoded HID++ 2.0 `0x2150` thumbwheel rotation notification
-        //    for the selected device (never generic vendor reports), including Options+'s
-        //    short post-end interpolation drain after `state == .ended`.
+        //    for the selected device AND independently verified Options+ event provenance.
         let isAllowedSyntheticPhase = scroll.scrollPhase == 0
             || scroll.scrollPhase == 1
             || scroll.scrollPhase == 2
             || scroll.scrollPhase == 4
+        let provenanceMatches: Bool = {
+            if !verifiedDriverPIDs.isEmpty {
+                return verifiedDriverPIDs.contains(scroll.sourceProcessID)
+            }
+            return scroll.sourceProcessID > 0
+        }()
         if !hasDuplicateVendorProductDevices,
            scroll.isContinuous,
            isAllowedSyntheticPhase,
+           provenanceMatches,
            let sample = recentHIDPPSamples.last(where: { sample in
                sample.registryEntryID == targetDevice.registryEntryID
                    && sample.delta != 0
@@ -317,15 +330,21 @@ public struct CalibrationAccumulator: Sendable, Equatable {
                    && (scroll.timestampNs - sample.timestampNs) <= (hidppCorrelationWindowNs + 65_000_000)
            }),
            let auth = DeltaNormalizer.authoritativeHorizontalDelta(from: scroll) {
-            // Ensure all observed 0x2150 notifications come from one consistent (deviceIndex, featureIndex).
+            // Ensure all observed 0x2150 notifications come from one consistent (deviceIndex, featureIndex)
+            // and one consistent Options+ driver PID.
             if let existingSlot = discoveredHIDPPDeviceIndex,
                let existingFeature = discoveredHIDPPFeatureIndex,
                (existingSlot != sample.deviceIndex || existingFeature != sample.featureIndex) {
                 ambiguousEvents += 1
                 return
             }
+            if let existingPID = observedDriverPID, existingPID != scroll.sourceProcessID {
+                ambiguousEvents += 1
+                return
+            }
             discoveredHIDPPDeviceIndex = sample.deviceIndex
             discoveredHIDPPFeatureIndex = sample.featureIndex
+            observedDriverPID = scroll.sourceProcessID
             hidppThumbWheelMatches += 1
             let sameSign = (sample.delta > 0 && auth.value > 0) || (sample.delta < 0 && auth.value < 0)
             if sameSign {
@@ -421,6 +440,7 @@ public struct CalibrationAccumulator: Sendable, Equatable {
                 hidToEventSign: sign,
                 hidppDeviceIndex: devIdx,
                 hidppFeatureIndex: featIdx,
+                verifiedDriverPID: observedDriverPID,
                 nativeZoomVerified: nativeZoomVerified,
                 calibratedAtUptimeNs: nowUptimeNs,
                 postDestination: postDestination,

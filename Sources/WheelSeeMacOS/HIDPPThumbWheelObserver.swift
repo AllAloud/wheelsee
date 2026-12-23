@@ -53,6 +53,7 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
 
     private let resolveRegistryID: @Sendable (Int, Int, UInt32) -> UInt64?
     private let onThumbWheelSample: @Sendable (HIDPPThumbWheelSample) -> Void
+    private let onSlotLinkChanged: (@Sendable (UInt64, UInt8, Bool) -> Void)?
 
     static func isHIDPPCollection(_ device: IOHIDDevice) -> Bool {
         let vendorID = (IOHIDDeviceGetProperty(device, kIOHIDVendorIDKey as CFString) as? NSNumber)?.intValue ?? 0
@@ -67,7 +68,8 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
         productID: Int,
         locationID: UInt32,
         resolveRegistryID: @escaping @Sendable (Int, Int, UInt32) -> UInt64?,
-        onThumbWheelSample: @escaping @Sendable (HIDPPThumbWheelSample) -> Void
+        onThumbWheelSample: @escaping @Sendable (HIDPPThumbWheelSample) -> Void,
+        onSlotLinkChanged: (@Sendable (UInt64, UInt8, Bool) -> Void)? = nil
     ) {
         self.device = device
         self.vendorID = vendorID
@@ -84,6 +86,7 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
         )
         self.resolveRegistryID = resolveRegistryID
         self.onThumbWheelSample = onThumbWheelSample
+        self.onSlotLinkChanged = onSlotLinkChanged
     }
 
     deinit {
@@ -212,8 +215,8 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
         return reply?.discoveredFeatureIndex
     }
 
-    fileprivate func handleInputReport(_ bytes: UnsafeBufferPointer<UInt8>) {
-        guard let packet = HIDPPPacket.parse(bytes) else { return }
+    fileprivate func handleInputReport(reportID: UInt32, bytes: UnsafeBufferPointer<UInt8>) {
+        guard let packet = HIDPPPacket.parse(bytes, reportID: reportID) else { return }
 
         // 1. Check if this packet answers our own in-flight read-only IRoot.getFeature(0x2150) query.
         let matchedPending: PendingDiscovery? = lock.withLock {
@@ -232,13 +235,20 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
             return
         }
 
-        // 2. If a paired wireless device wakes up behind the receiver (0x41 link established)
-        //    and its slot has not been mapped yet, trigger read-only 0x2150 discovery for that slot.
-        if packet.isDeviceConnectionNotification && packet.reportsEstablishedLink {
-            let needsDiscovery = lock.withLock {
-                active && thumbWheelFeatureBySlot[packet.deviceIndex] == nil
+        // 2. Receiver wireless link-change notification (0x41): ALWAYS invalidate cached slot
+        //    mapping on link down or link up so stale mappings are never reused, then rediscover
+        //    read-only when the link is established.
+        if packet.isDeviceConnectionNotification {
+            let linkUp = packet.reportsEstablishedLink
+            let wasActive: Bool = lock.withLock {
+                thumbWheelFeatureBySlot.removeValue(forKey: packet.deviceIndex)
+                lastDiscoveryAttemptNsBySlot.removeValue(forKey: packet.deviceIndex)
+                return active
             }
-            if needsDiscovery {
+            if let regID = resolveRegistryID(vendorID, productID, locationID), regID != 0 {
+                onSlotLinkChanged?(regID, packet.deviceIndex, linkUp)
+            }
+            if wasActive && linkUp {
                 triggerDiscovery(slots: [packet.deviceIndex])
             }
             return
@@ -303,8 +313,13 @@ private func hidppInputReportCallback(
     _ report: UnsafeMutablePointer<UInt8>,
     _ reportLength: CFIndex
 ) {
-    guard result == kIOReturnSuccess, reportLength > 0, let context else { return }
+    guard result == kIOReturnSuccess,
+          type == kIOHIDReportTypeInput,
+          reportLength > 0,
+          let context else {
+        return
+    }
     let session = Unmanaged<HIDPPInterfaceSession>.fromOpaque(context).takeUnretainedValue()
     let buffer = UnsafeBufferPointer(start: report, count: Int(reportLength))
-    session.handleInputReport(buffer)
+    session.handleInputReport(reportID: reportID, bytes: buffer)
 }

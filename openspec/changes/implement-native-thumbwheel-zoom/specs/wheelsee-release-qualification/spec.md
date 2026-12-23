@@ -30,7 +30,7 @@ WheelSee SHALL keep the event callback bounded and avoid synchronous registry, f
 - **THEN** p95 callback time targets below 1 ms, idle process CPU targets at most 0.5% over 10 minutes, and a one-hour mixed soak demonstrates bounded queue and stable memory after warm-up; deviations are documented and explicitly reviewed rather than concealed
 
 ### Requirement: Permissive provenance and truthful packaging
-The original implementation SHALL be MIT, and any adapted implementation SHALL have reviewed file-level provenance and compatible notices. Release artifacts SHALL contain no restricted/private code, data, credentials or undocumented runtime dependencies.
+The original implementation SHALL be MIT, and any adapted implementation SHALL have reviewed file-level provenance and compatible notices. Release artifacts SHALL contain no restricted/private code, data, credentials or undocumented runtime dependencies. By explicit maintainer decision for WheelSee 0.1.0, ad-hoc signing (`CODESIGN_IDENTITY="-"`) is an approved free-distribution policy without requiring paid Apple Developer membership, provided the artifact is clearly labeled as ad-hoc signed and not Apple-notarized, Gatekeeper behavior and reproducible source-build instructions are documented honestly, and optional Developer ID signing/notarization support is preserved without recommending weakening system security.
 
 #### Scenario: Before distribution
 - **WHEN** a release is considered

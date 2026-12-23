@@ -16,95 +16,157 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
     public typealias DevicesChangedHandler = @Sendable ([DeviceFingerprint]) -> Void
     public typealias RawSampleHandler = @Sendable (RawHIDWheelSample) -> Void
     public typealias HIDPPSampleHandler = @Sendable (HIDPPThumbWheelSample) -> Void
+    public typealias HIDPPSlotLinkChangedHandler = @Sendable (UInt64, UInt8, Bool) -> Void
+
+    /// Exclusive per-generation owner of IOHIDManager resources, device maps, and callbacks.
+    /// Guarantees an old stopping worker thread can NEVER mutate or invalidate a newer session.
+    fileprivate final class MonitorSession: @unchecked Sendable {
+        let generation: UInt64
+        weak var monitor: HIDDeviceMonitor?
+        let lock = UnfairLock()
+        var manager: IOHIDManager?
+        var managerOpenedLive = false
+        var runLoop: CFRunLoop?
+        var thread: Thread?
+        var stoppedSemaphore = DispatchSemaphore(value: 0)
+        var active = true
+        var devicesByRegistryID: [UInt64: DeviceFingerprint] = [:]
+        var registryIDByDevicePtr: [UnsafeRawPointer: UInt64] = [:]
+        var hidppSessionsByDevicePtr: [UnsafeRawPointer: HIDPPInterfaceSession] = [:]
+
+        init(generation: UInt64, monitor: HIDDeviceMonitor) {
+            self.generation = generation
+            self.monitor = monitor
+        }
+
+        var isLive: Bool {
+            lock.withLock { active && runLoop != nil }
+        }
+
+        func currentDevices() -> [DeviceFingerprint] {
+            lock.withLock {
+                devicesByRegistryID.values.sorted { lhs, rhs in
+                    if lhs.displayName != rhs.displayName {
+                        return lhs.displayName < rhs.displayName
+                    }
+                    return lhs.registryEntryID < rhs.registryEntryID
+                }
+            }
+        }
+
+        func rediscoverHIDPPFeatures() {
+            let sessions: [HIDPPInterfaceSession] = lock.withLock {
+                active ? Array(hidppSessionsByDevicePtr.values) : []
+            }
+            for s in sessions {
+                s.rediscoverUnmappedSlots()
+            }
+        }
+
+        func stop() {
+            let (rl, worker, stopped): (CFRunLoop?, Thread?, DispatchSemaphore) = lock.withLock {
+                active = false
+                let currentRL = runLoop
+                let currentWorker = thread
+                runLoop = nil
+                return (currentRL, currentWorker, stoppedSemaphore)
+            }
+            if let rl {
+                CFRunLoopStop(rl)
+            }
+            if worker != nil && Thread.current !== worker {
+                _ = stopped.wait(timeout: .now() + 1.0)
+            }
+        }
+    }
 
     private let lock = UnfairLock()
-    private var manager: IOHIDManager?
-    private var managerOpenedLive = false
-    private var thread: Thread?
-    private var runLoop: CFRunLoop?
-    private var running = false
-    private var sessionToken: UInt64 = 0
-    private var stoppedSemaphore: DispatchSemaphore?
-    private var devicesByRegistryID: [UInt64: DeviceFingerprint] = [:]
-    private var registryIDByDevicePtr: [UnsafeRawPointer: UInt64] = [:]
-    private var hidppSessionsByDevicePtr: [UnsafeRawPointer: HIDPPInterfaceSession] = [:]
+    private var generation: UInt64 = 0
+    private var activeSession: MonitorSession?
+    private var cachedFallbackDevices: [DeviceFingerprint] = []
 
     private let onDevicesChanged: DevicesChangedHandler
     private let onRawSample: RawSampleHandler
     private let onHIDPPSample: HIDPPSampleHandler?
+    private let onHIDPPSlotLinkChanged: HIDPPSlotLinkChangedHandler?
 
     public init(
         onDevicesChanged: @escaping DevicesChangedHandler,
         onRawSample: @escaping RawSampleHandler,
-        onHIDPPSample: HIDPPSampleHandler? = nil
+        onHIDPPSample: HIDPPSampleHandler? = nil,
+        onHIDPPSlotLinkChanged: HIDPPSlotLinkChangedHandler? = nil
     ) {
         self.onDevicesChanged = onDevicesChanged
         self.onRawSample = onRawSample
         self.onHIDPPSample = onHIDPPSample
+        self.onHIDPPSlotLinkChanged = onHIDPPSlotLinkChanged
     }
 
     deinit {
         stop()
     }
 
-    /// Returns `true` when `IOHIDManager` is actively open and delivering live hot-plug
-    /// and raw HID callbacks on its run loop (requires Input Monitoring on modern macOS).
+    /// Returns `true` when `IOHIDManager` (or individual Logitech HID++ session) is actively
+    /// open and delivering live callbacks on its current generation's run loop.
     public var isLiveHIDMonitoring: Bool {
-        lock.withLock { running && runLoop != nil }
+        let session = lock.withLock { activeSession }
+        return session?.isLive ?? false
+    }
+
+    internal var currentGenerationForTesting: UInt64 {
+        lock.withLock { generation }
+    }
+
+    fileprivate func isCurrentSession(_ session: MonitorSession) -> Bool {
+        lock.withLock { activeSession === session }
     }
 
     /// Re-runs read-only HID++ `IRoot.getFeature(0x2150)` discovery for any unmapped slots
     /// (for example, if a wireless mouse was asleep when WheelSee launched).
     public func rediscoverHIDPPFeatures() {
-        let sessions: [HIDPPInterfaceSession] = lock.withLock {
-            Array(hidppSessionsByDevicePtr.values)
-        }
-        for session in sessions {
-            session.rediscoverUnmappedSlots()
-        }
+        let session = lock.withLock { activeSession }
+        session?.rediscoverHIDPPFeatures()
     }
 
     public func currentDevices() -> [DeviceFingerprint] {
-        lock.withLock {
-            devicesByRegistryID.values.sorted { lhs, rhs in
-                if lhs.displayName != rhs.displayName {
-                    return lhs.displayName < rhs.displayName
-                }
-                return lhs.registryEntryID < rhs.registryEntryID
-            }
+        let (session, fallback): (MonitorSession?, [DeviceFingerprint]) = lock.withLock {
+            (activeSession, cachedFallbackDevices)
         }
+        if let session {
+            let live = session.currentDevices()
+            if !live.isEmpty { return live }
+        }
+        return fallback
     }
 
     @discardableResult
     public func start() -> Bool {
-        let token: UInt64? = lock.withLock {
-            if running { return nil }
-            running = true
-            sessionToken &+= 1
-            return sessionToken
+        let newSession: MonitorSession? = lock.withLock {
+            if let existing = activeSession, existing.isLive {
+                return nil
+            }
+            generation &+= 1
+            let session = MonitorSession(generation: generation, monitor: self)
+            activeSession = session
+            return session
         }
-        guard let myToken = token else { return true }
+        guard let session = newSession else { return true }
 
         let ready = DispatchSemaphore(value: 0)
-        let stopped = DispatchSemaphore(value: 0)
         let startSucceeded = LockedBox(false)
-
-        lock.withLock {
-            self.stoppedSemaphore = stopped
-        }
+        let retainedSession = Unmanaged.passRetained(session)
 
         let worker = Thread { [weak self] in
-            defer { stopped.signal() }
+            defer {
+                session.stoppedSemaphore.signal()
+                retainedSession.release()
+            }
             guard let self else {
                 ready.signal()
                 return
             }
             guard let rl = CFRunLoopGetCurrent() else {
-                self.lock.withLock {
-                    if self.sessionToken == myToken {
-                        self.running = false
-                    }
-                }
+                session.lock.withLock { session.active = false }
                 startSucceeded.set(false)
                 ready.signal()
                 return
@@ -127,7 +189,7 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
             ]
             IOHIDManagerSetDeviceMatchingMultiple(mgr, [mouseMatch, pointerMatch, vendorMatch] as CFArray)
 
-            let context = Unmanaged.passUnretained(self).toOpaque()
+            let context = retainedSession.toOpaque()
             IOHIDManagerRegisterDeviceMatchingCallback(mgr, hidDeviceMatchedCallback, context)
             IOHIDManagerRegisterDeviceRemovalCallback(mgr, hidDeviceRemovedCallback, context)
             IOHIDManagerRegisterInputValueCallback(mgr, hidInputValueCallback, context)
@@ -136,20 +198,17 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
             let openResult = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
             let managerOpened = (openResult == kIOReturnSuccess)
             if !managerOpened {
-                // Even if an unrelated mouse/trackpad caused IOHIDManagerOpen to return a
-                // partial error (e.g., kIOReturnNotPermitted / kIOReturnExclusiveAccess),
-                // populate read-only pointing devices AND attempt to open Logitech HID++
-                // collections individually (nonexclusively) so Options+ coexistence stays alive.
                 let fallbackDevices = Self.enumerateConnectedPointingDevicesReadOnly()
-                self.lock.withLock {
-                    if self.sessionToken == myToken {
-                        self.devicesByRegistryID.removeAll()
-                        for dev in fallbackDevices {
-                            self.devicesByRegistryID[dev.registryEntryID] = dev
-                        }
+                session.lock.withLock {
+                    session.devicesByRegistryID.removeAll()
+                    for dev in fallbackDevices {
+                        session.devicesByRegistryID[dev.registryEntryID] = dev
                     }
                 }
-                self.onDevicesChanged(fallbackDevices)
+                if self.isCurrentSession(session) {
+                    self.lock.withLock { self.cachedFallbackDevices = fallbackDevices }
+                    self.onDevicesChanged(fallbackDevices)
+                }
             }
 
             // Activate inside the run loop itself so stop() called right before CFRunLoopRun()
@@ -160,15 +219,15 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
                     ready.signal()
                     return
                 }
-                let stillActive = self.lock.withLock { self.sessionToken == myToken && self.running }
+                let stillActive = session.lock.withLock { session.active } && self.isCurrentSession(session)
                 if stillActive {
                     var openedAnyHIDPP = false
                     if let existingSet = IOHIDManagerCopyDevices(mgr) as? Set<IOHIDDevice> {
                         for dev in existingSet {
                             if managerOpened {
-                                self.handleDeviceMatched(dev)
+                                self.handleDeviceMatched(dev, in: session)
                             } else if HIDPPInterfaceSession.isHIDPPCollection(dev) {
-                                if self.attachHIDPPSession(for: dev, openDeviceIndividually: true) {
+                                if self.attachHIDPPSession(for: dev, in: session, openDeviceIndividually: true) {
                                     openedAnyHIDPP = true
                                 }
                             }
@@ -189,16 +248,14 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
                 }
             }
 
-            let shouldProceed: Bool = self.lock.withLock {
-                guard self.sessionToken == myToken, self.running else {
-                    return false
-                }
-                self.manager = mgr
-                self.managerOpenedLive = managerOpened
-                self.runLoop = rl
+            let shouldProceed: Bool = session.lock.withLock {
+                guard session.active else { return false }
+                session.manager = mgr
+                session.managerOpenedLive = managerOpened
+                session.runLoop = rl
                 return true
             }
-            guard shouldProceed else {
+            guard shouldProceed && self.isCurrentSession(session) else {
                 if managerOpened {
                     IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
                 }
@@ -211,63 +268,65 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
             CFRunLoopWakeUp(rl)
             CFRunLoopRun()
 
-            let sessionsToInvalidate: [HIDPPInterfaceSession] = self.lock.withLock {
-                let sessions = Array(self.hidppSessionsByDevicePtr.values)
-                if self.sessionToken == myToken {
-                    self.hidppSessionsByDevicePtr.removeAll()
-                }
-                return sessions
+            let sessionsToInvalidate: [HIDPPInterfaceSession] = session.lock.withLock {
+                let list = Array(session.hidppSessionsByDevicePtr.values)
+                session.hidppSessionsByDevicePtr.removeAll()
+                return list
             }
-            for session in sessionsToInvalidate {
-                session.invalidate()
+            for hidppSession in sessionsToInvalidate {
+                hidppSession.invalidate()
             }
 
             if managerOpened {
                 IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
             }
             IOHIDManagerUnscheduleFromRunLoop(mgr, rl, CFRunLoopMode.defaultMode.rawValue)
+            session.lock.withLock {
+                session.manager = nil
+                session.managerOpenedLive = false
+                session.runLoop = nil
+                session.thread = nil
+                session.active = false
+                session.devicesByRegistryID.removeAll()
+                session.registryIDByDevicePtr.removeAll()
+                session.hidppSessionsByDevicePtr.removeAll()
+            }
             self.lock.withLock {
-                if self.sessionToken == myToken {
-                    self.manager = nil
-                    self.managerOpenedLive = false
-                    self.runLoop = nil
-                    self.thread = nil
-                    self.running = false
-                    self.devicesByRegistryID.removeAll()
-                    self.registryIDByDevicePtr.removeAll()
-                    self.hidppSessionsByDevicePtr.removeAll()
+                if self.activeSession === session {
+                    self.activeSession = nil
                 }
             }
         }
-        worker.name = "org.allaloud.wheelsee.hid-monitor"
+        worker.name = "org.allaloud.wheelsee.hid-monitor.\(session.generation)"
         worker.qualityOfService = QualityOfService.userInteractive
-        lock.withLock {
-            self.thread = worker
+        session.lock.withLock {
+            session.thread = worker
         }
         worker.start()
         if ready.wait(timeout: .now() + 2.0) == .timedOut {
-            stop()
+            cancelSession(session)
             return false
         }
         return startSucceeded.get()
     }
 
+    private func cancelSession(_ session: MonitorSession) {
+        lock.withLock {
+            if activeSession === session {
+                activeSession = nil
+            }
+        }
+        session.stop()
+    }
+
     public func stop() {
-        let (rl, stopped, worker): (CFRunLoop?, DispatchSemaphore?, Thread?) = lock.withLock {
-            sessionToken &+= 1
-            running = false
-            let currentRL = runLoop
-            let currentStopped = stoppedSemaphore
-            let currentWorker = thread
-            runLoop = nil
-            return (currentRL, currentStopped, currentWorker)
+        let oldSession: MonitorSession? = lock.withLock {
+            generation &+= 1
+            let current = activeSession
+            activeSession = nil
+            return current
         }
-        if let rl {
-            CFRunLoopStop(rl)
-        }
-        if let stopped, Thread.current !== worker {
-            _ = stopped.wait(timeout: .now() + 1.0)
-        }
+        oldSession?.stop()
     }
 
     /// Read-only IORegistry pointing-device enumeration that requires neither
@@ -381,7 +440,11 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
     }
 
     @discardableResult
-    private func attachHIDPPSession(for device: IOHIDDevice, openDeviceIndividually: Bool) -> Bool {
+    private func attachHIDPPSession(
+        for device: IOHIDDevice,
+        in monitorSession: MonitorSession,
+        openDeviceIndividually: Bool
+    ) -> Bool {
         let devPtr = Unmanaged.passUnretained(device).toOpaque()
         guard HIDPPInterfaceSession.isHIDPPCollection(device) else {
             return false
@@ -391,83 +454,95 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
         let locationID = UInt32(truncatingIfNeeded: Self.intProperty(device, key: kIOHIDLocationIDKey) ?? 0)
         guard vendorID != 0, productID != 0 else { return false }
 
-        let session = HIDPPInterfaceSession(
+        let hidppSession = HIDPPInterfaceSession(
             device: device,
             vendorID: vendorID,
             productID: productID,
             locationID: locationID,
-            resolveRegistryID: { [weak self] vid, pid, loc in
-                guard let self else { return nil }
-                return self.lock.withLock {
-                    Self.resolveUniqueVendorReportTarget(
-                        devices: Array(self.devicesByRegistryID.values),
+            resolveRegistryID: { [weak monitorSession] vid, pid, loc in
+                guard let monitorSession else { return nil }
+                return monitorSession.lock.withLock {
+                    guard monitorSession.active else { return nil }
+                    return Self.resolveUniqueVendorReportTarget(
+                        devices: Array(monitorSession.devicesByRegistryID.values),
                         vendorID: vid,
                         productID: pid,
                         locationID: loc
                     )
                 }
             },
-            onThumbWheelSample: { [weak self] sample in
-                self?.onHIDPPSample?(sample)
+            onThumbWheelSample: { [weak self, weak monitorSession] sample in
+                guard let self, let monitorSession, self.isCurrentSession(monitorSession) else { return }
+                self.onHIDPPSample?(sample)
+            },
+            onSlotLinkChanged: { [weak self, weak monitorSession] regID, slot, linkUp in
+                guard let self, let monitorSession, self.isCurrentSession(monitorSession) else { return }
+                self.onHIDPPSlotLinkChanged?(regID, slot, linkUp)
             }
         )
-        let alreadyRegistered: Bool = lock.withLock {
-            if hidppSessionsByDevicePtr[UnsafeRawPointer(devPtr)] != nil {
+        let alreadyRegistered: Bool = monitorSession.lock.withLock {
+            guard monitorSession.active else { return true }
+            if monitorSession.hidppSessionsByDevicePtr[UnsafeRawPointer(devPtr)] != nil {
                 return true
             }
-            hidppSessionsByDevicePtr[UnsafeRawPointer(devPtr)] = session
+            monitorSession.hidppSessionsByDevicePtr[UnsafeRawPointer(devPtr)] = hidppSession
             return false
         }
         if alreadyRegistered {
             return true
         }
-        if !session.registerAndDiscover(openDeviceIndividually: openDeviceIndividually) {
-            lock.withLock {
-                _ = hidppSessionsByDevicePtr.removeValue(forKey: UnsafeRawPointer(devPtr))
+        if !hidppSession.registerAndDiscover(openDeviceIndividually: openDeviceIndividually) {
+            monitorSession.lock.withLock {
+                _ = monitorSession.hidppSessionsByDevicePtr.removeValue(forKey: UnsafeRawPointer(devPtr))
             }
             return false
         }
         return true
     }
 
-    fileprivate func handleDeviceMatched(_ device: IOHIDDevice) {
+    fileprivate func handleDeviceMatched(_ device: IOHIDDevice, in session: MonitorSession) {
+        guard isCurrentSession(session) else { return }
         let devPtr = Unmanaged.passUnretained(device).toOpaque()
         let primaryPage = Self.intProperty(device, key: kIOHIDPrimaryUsagePageKey) ?? 0
         if primaryPage >= 0xFF00 {
-            let needsIndividualOpen = lock.withLock { !managerOpenedLive }
-            _ = attachHIDPPSession(for: device, openDeviceIndividually: needsIndividualOpen)
+            let needsIndividualOpen = session.lock.withLock { !session.managerOpenedLive }
+            _ = attachHIDPPSession(for: device, in: session, openDeviceIndividually: needsIndividualOpen)
             return
         }
 
         guard let fingerprint = Self.buildFingerprint(for: device) else {
             return
         }
-        let updatedList: [DeviceFingerprint] = lock.withLock {
-            registryIDByDevicePtr[UnsafeRawPointer(devPtr)] = fingerprint.registryEntryID
-            devicesByRegistryID[fingerprint.registryEntryID] = fingerprint
-            return devicesByRegistryID.values.sorted { $0.displayName < $1.displayName }
+        let updatedList: [DeviceFingerprint]? = session.lock.withLock {
+            guard session.active else { return nil }
+            session.registryIDByDevicePtr[UnsafeRawPointer(devPtr)] = fingerprint.registryEntryID
+            session.devicesByRegistryID[fingerprint.registryEntryID] = fingerprint
+            return session.devicesByRegistryID.values.sorted { $0.displayName < $1.displayName }
         }
-        onDevicesChanged(updatedList)
+        if let updatedList, isCurrentSession(session) {
+            onDevicesChanged(updatedList)
+        }
     }
 
-    fileprivate func handleDeviceRemoved(_ device: IOHIDDevice) {
+    fileprivate func handleDeviceRemoved(_ device: IOHIDDevice, in session: MonitorSession) {
         let devPtr = Unmanaged.passUnretained(device).toOpaque()
-        let removedSession: HIDPPInterfaceSession? = lock.withLock {
-            hidppSessionsByDevicePtr.removeValue(forKey: UnsafeRawPointer(devPtr))
+        let removedSession: HIDPPInterfaceSession? = session.lock.withLock {
+            session.hidppSessionsByDevicePtr.removeValue(forKey: UnsafeRawPointer(devPtr))
         }
-        if let session = removedSession {
-            session.invalidate()
+        if let hidppSession = removedSession {
+            hidppSession.invalidate()
             return
         }
 
-        let updatedList: [DeviceFingerprint]? = lock.withLock {
-            guard let regID = registryIDByDevicePtr.removeValue(forKey: UnsafeRawPointer(devPtr)) else {
+        let updatedList: [DeviceFingerprint]? = session.lock.withLock {
+            guard let regID = session.registryIDByDevicePtr.removeValue(forKey: UnsafeRawPointer(devPtr)) else {
                 return nil
             }
-            devicesByRegistryID.removeValue(forKey: regID)
-            return devicesByRegistryID.values.sorted { $0.displayName < $1.displayName }
+            session.devicesByRegistryID.removeValue(forKey: regID)
+            guard session.active else { return nil }
+            return session.devicesByRegistryID.values.sorted { $0.displayName < $1.displayName }
         }
-        if let updatedList {
+        if let updatedList, isCurrentSession(session) {
             onDevicesChanged(updatedList)
         }
     }
@@ -499,7 +574,8 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
         return exact.count == 1 ? exact[0].registryEntryID : nil
     }
 
-    fileprivate func handleInputValue(_ value: IOHIDValue) {
+    fileprivate func handleInputValue(_ value: IOHIDValue, in session: MonitorSession) {
+        guard isCurrentSession(session) else { return }
         let element = IOHIDValueGetElement(value)
         let usagePage = IOHIDElementGetUsagePage(element)
         let usage = IOHIDElementGetUsage(element)
@@ -518,10 +594,10 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
 
         let device = IOHIDElementGetDevice(element)
         let devPtr = Unmanaged.passUnretained(device).toOpaque()
-        let registryID: UInt64? = lock.withLock {
-            registryIDByDevicePtr[UnsafeRawPointer(devPtr)]
+        let registryID: UInt64? = session.lock.withLock {
+            session.active ? session.registryIDByDevicePtr[UnsafeRawPointer(devPtr)] : nil
         }
-        guard let registryID, registryID != 0 else { return }
+        guard let registryID, registryID != 0, isCurrentSession(session) else { return }
 
         let sample = RawHIDWheelSample(
             timestampNs: DispatchTime.now().uptimeNanoseconds,
@@ -656,8 +732,8 @@ private func hidDeviceMatchedCallback(
     _ device: IOHIDDevice
 ) {
     guard let context else { return }
-    let monitor = Unmanaged<HIDDeviceMonitor>.fromOpaque(context).takeUnretainedValue()
-    monitor.handleDeviceMatched(device)
+    let session = Unmanaged<HIDDeviceMonitor.MonitorSession>.fromOpaque(context).takeUnretainedValue()
+    session.monitor?.handleDeviceMatched(device, in: session)
 }
 
 private func hidDeviceRemovedCallback(
@@ -667,8 +743,8 @@ private func hidDeviceRemovedCallback(
     _ device: IOHIDDevice
 ) {
     guard let context else { return }
-    let monitor = Unmanaged<HIDDeviceMonitor>.fromOpaque(context).takeUnretainedValue()
-    monitor.handleDeviceRemoved(device)
+    let session = Unmanaged<HIDDeviceMonitor.MonitorSession>.fromOpaque(context).takeUnretainedValue()
+    session.monitor?.handleDeviceRemoved(device, in: session)
 }
 
 private func hidInputValueCallback(
@@ -678,6 +754,6 @@ private func hidInputValueCallback(
     _ value: IOHIDValue
 ) {
     guard let context else { return }
-    let monitor = Unmanaged<HIDDeviceMonitor>.fromOpaque(context).takeUnretainedValue()
-    monitor.handleInputValue(value)
+    let session = Unmanaged<HIDDeviceMonitor.MonitorSession>.fromOpaque(context).takeUnretainedValue()
+    session.monitor?.handleInputValue(value, in: session)
 }

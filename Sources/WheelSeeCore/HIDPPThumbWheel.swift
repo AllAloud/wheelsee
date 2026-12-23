@@ -71,21 +71,53 @@ public struct HIDPPPacket: Equatable, Sendable {
         isDeviceConnectionNotification && parameters.first.map { ($0 & 0x40) == 0 } == true
     }
 
-    public static func parse(_ data: Data) -> HIDPPPacket? {
+    public static func parse(_ data: Data, reportID providedReportID: UInt32? = nil) -> HIDPPPacket? {
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                 return nil
             }
-            return parse(UnsafeBufferPointer(start: base, count: raw.count))
+            return parse(UnsafeBufferPointer(start: base, count: raw.count), reportID: providedReportID)
         }
     }
 
-    public static func parse(_ bytes: UnsafeBufferPointer<UInt8>) -> HIDPPPacket? {
+    /// Strictly validates HID++ 2.0 transport framing (report ID `0x10` short or `0x11` long)
+    /// and minimum report length (7 bytes for short, 20 bytes for long — or 6/19 when macOS
+    /// strips the leading report ID and delivers it via `providedReportID`).
+    /// Rejects truncated, malformed, and non-HID++ reports.
+    public static func parse(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        reportID providedReportID: UInt32? = nil
+    ) -> HIDPPPacket? {
         guard let first = bytes.first else { return nil }
-        let offset = (first == shortReportID || first == longReportID) ? 1 : 0
-        guard bytes.count >= max(4, offset + 3) else { return nil }
+
+        let resolvedReportID: UInt8
+        let offset: Int
+        let minPayloadLength: Int
+
+        if first == shortReportID || first == longReportID {
+            // If IOKit also supplied a non-zero reportID, it MUST agree with byte 0.
+            if let provided = providedReportID, provided != 0, provided != UInt32(first) {
+                return nil
+            }
+            resolvedReportID = first
+            offset = 1
+            minPayloadLength = (first == shortReportID) ? shortReportLength : longReportLength
+        } else if let provided = providedReportID,
+                  provided == UInt32(shortReportID) || provided == UInt32(longReportID) {
+            resolvedReportID = UInt8(provided)
+            offset = 0
+            minPayloadLength = (resolvedReportID == shortReportID) ? (shortReportLength - 1) : (longReportLength - 1)
+        } else {
+            // Neither byte 0 nor IOKit reportID is a valid HID++ 0x10/0x11 report ID.
+            return nil
+        }
+
+        guard bytes.count >= minPayloadLength, bytes.count >= offset + 3 else {
+            return nil
+        }
+
         return HIDPPPacket(
-            reportID: offset == 1 ? first : nil,
+            reportID: resolvedReportID,
             deviceIndex: bytes[offset],
             featureIndex: bytes[offset + 1],
             function: bytes[offset + 2] >> 4,
@@ -221,23 +253,44 @@ public struct HIDPPThumbWheelGestureTracker: Sendable, Equatable {
         public var lastNonZeroDelta: Int16
         public var state: HIDPPThumbWheelGestureState
         public var endedTimestampNs: UInt64?
+        /// Bounded per-report interpolated frame budget so unrelated floods of continuous
+        /// synthetic scrolls cannot ride an active gesture window indefinitely.
+        public var remainingFramesBudget: Int
+        /// Bounded post-end drain frame budget (closed immediately on CGEvent scrollPhase == 4).
+        public var remainingPostEndDrainFrames: Int
     }
 
     public enum CorrelationCheck: Sendable, Equatable {
         case matched
         case noActiveGesture
         case signMismatch
+        case budgetExhausted
     }
+
+    public static let defaultMaxFramesPerReport: Int = 4
+    public static let defaultMaxPostEndDrainFrames: Int = 2
 
     private var states: [DeviceGestureState] = []
     public let maxTrackedDevices: Int
+    public let maxFramesPerReport: Int
+    public let maxPostEndDrainFrames: Int
 
-    public init(maxTrackedDevices: Int = 8) {
+    public init(
+        maxTrackedDevices: Int = 8,
+        maxFramesPerReport: Int = HIDPPThumbWheelGestureTracker.defaultMaxFramesPerReport,
+        maxPostEndDrainFrames: Int = HIDPPThumbWheelGestureTracker.defaultMaxPostEndDrainFrames
+    ) {
         self.maxTrackedDevices = max(1, maxTrackedDevices)
+        self.maxFramesPerReport = max(1, maxFramesPerReport)
+        self.maxPostEndDrainFrames = max(0, maxPostEndDrainFrames)
     }
 
     public mutating func clear() {
         states.removeAll(keepingCapacity: true)
+    }
+
+    public mutating func invalidateSlot(registryEntryID: UInt64, deviceIndex: UInt8) {
+        states.removeAll { $0.registryEntryID == registryEntryID && $0.deviceIndex == deviceIndex }
     }
 
     public mutating func record(_ sample: HIDPPThumbWheelSample) {
@@ -251,16 +304,20 @@ public struct HIDPPThumbWheelGestureTracker: Sendable, Equatable {
             if sample.delta != 0 {
                 current.lastRotationTimestampNs = sample.timestampNs
                 current.lastNonZeroDelta = sample.delta
+                current.remainingFramesBudget = maxFramesPerReport
                 if sample.state.isActiveGesture {
                     current.endedTimestampNs = nil
+                    current.remainingPostEndDrainFrames = maxPostEndDrainFrames
                 }
             }
             if sample.state == .ended || sample.state == .inactive {
                 if current.endedTimestampNs == nil {
                     current.endedTimestampNs = sample.timestampNs
+                    current.remainingPostEndDrainFrames = maxPostEndDrainFrames
                 }
             } else if sample.state == .began {
                 current.endedTimestampNs = nil
+                current.remainingPostEndDrainFrames = maxPostEndDrainFrames
             }
             states[idx] = current
             return
@@ -276,30 +333,35 @@ public struct HIDPPThumbWheelGestureTracker: Sendable, Equatable {
             lastRotationTimestampNs: sample.delta != 0 ? sample.timestampNs : 0,
             lastNonZeroDelta: sample.delta,
             state: sample.state,
-            endedTimestampNs: (sample.state == .ended || sample.state == .inactive) ? sample.timestampNs : nil
+            endedTimestampNs: (sample.state == .ended || sample.state == .inactive) ? sample.timestampNs : nil,
+            remainingFramesBudget: sample.delta != 0 ? maxFramesPerReport : 0,
+            remainingPostEndDrainFrames: maxPostEndDrainFrames
         ))
     }
 
-    /// Evaluates whether a continuous `senderID == 0` horizontal `CGEvent` at `eventTimestampNs`
-    /// with `eventDelta` correlates with an active (or briefly draining) decoded `0x2150`
-    /// thumbwheel gesture on `(registryEntryID, deviceIndex, featureIndex)` with matching sign.
-    public func evaluate(
+    /// Evaluates AND consumes one bounded frame from an active (or briefly draining) decoded
+    /// `0x2150` thumbwheel gesture on `(registryEntryID, deviceIndex, featureIndex)` with
+    /// matching sign. Closes the drain window immediately once a `scrollPhase == 4` end frame
+    /// is consumed.
+    public mutating func consumeIfMatched(
         registryEntryID: UInt64,
         deviceIndex: UInt8,
         featureIndex: UInt8,
         eventTimestampNs: UInt64,
         eventDelta: Double,
+        isGestureEndPhase: Bool,
         hidToEventSign: Int,
         activeReportWindowNs: UInt64,
         postEndDrainWindowNs: UInt64
     ) -> CorrelationCheck {
-        guard let current = states.first(where: {
+        guard let idx = states.firstIndex(where: {
             $0.registryEntryID == registryEntryID
                 && $0.deviceIndex == deviceIndex
                 && $0.featureIndex == featureIndex
         }) else {
             return .noActiveGesture
         }
+        var current = states[idx]
         guard current.lastNonZeroDelta != 0, current.lastRotationTimestampNs != 0 else {
             return .noActiveGesture
         }
@@ -307,10 +369,26 @@ public struct HIDPPThumbWheelGestureTracker: Sendable, Equatable {
             return .noActiveGesture
         }
 
+        let expectedPositive = (current.lastNonZeroDelta > 0) == (hidToEventSign > 0)
+        let actualPositive = eventDelta > 0
+        if expectedPositive != actualPositive {
+            return .signMismatch
+        }
+
         if current.state.isActiveGesture {
             guard (eventTimestampNs - current.lastRotationTimestampNs) <= activeReportWindowNs else {
                 return .noActiveGesture
             }
+            guard current.remainingFramesBudget > 0 else {
+                return .budgetExhausted
+            }
+            current.remainingFramesBudget -= 1
+            if isGestureEndPhase {
+                current.remainingFramesBudget = 0
+                current.remainingPostEndDrainFrames = 0
+            }
+            states[idx] = current
+            return .matched
         } else {
             guard let endedNs = current.endedTimestampNs,
                   eventTimestampNs >= endedNs,
@@ -318,14 +396,13 @@ public struct HIDPPThumbWheelGestureTracker: Sendable, Equatable {
                   (eventTimestampNs - current.lastRotationTimestampNs) <= (activeReportWindowNs + postEndDrainWindowNs) else {
                 return .noActiveGesture
             }
+            guard current.remainingPostEndDrainFrames > 0 else {
+                return .budgetExhausted
+            }
+            current.remainingPostEndDrainFrames = isGestureEndPhase ? 0 : (current.remainingPostEndDrainFrames - 1)
+            states[idx] = current
+            return .matched
         }
-
-        let expectedPositive = (current.lastNonZeroDelta > 0) == (hidToEventSign > 0)
-        let actualPositive = eventDelta > 0
-        if expectedPositive != actualPositive {
-            return .signMismatch
-        }
-        return .matched
     }
 
     /// Returns whether any OTHER tracked `(registryEntryID, deviceIndex)` had `0x2150` activity

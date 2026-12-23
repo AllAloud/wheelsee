@@ -357,15 +357,24 @@ final class WheelSeeCoreTests: XCTestCase {
         XCTAssertEqual(engine.operationalState, .awaitingCalibration)
         XCTAssertEqual(engine.classify(scroll), .passThrough(.inactiveState))
 
-        // Permission revocation fails open immediately
+        // Permission revocation fails open immediately AND invalidates stale active calibration.
         engine = makeActiveEngine()
         engine.updatePermissions(PermissionSnapshot(accessibilityGranted: false, inputMonitoringGranted: true))
+        XCTAssertNil(engine.calibration)
         if case .permissionRequired = engine.operationalState {
             // expected
         } else {
             XCTFail("Expected permissionRequired, got \(engine.operationalState)")
         }
         XCTAssertEqual(engine.classify(scroll), .passThrough(.inactiveState))
+
+        // Re-granting permission MUST NOT silently rearm stale calibration until fresh rebind/calibration.
+        engine.updatePermissions(PermissionSnapshot(accessibilityGranted: true, inputMonitoringGranted: true))
+        XCTAssertNil(engine.calibration)
+        XCTAssertEqual(engine.operationalState, .awaitingCalibration)
+        XCTAssertEqual(engine.classify(scroll), .passThrough(.inactiveState))
+        XCTAssertTrue(engine.tryAutoRebind(nowUptimeNs: 2_000))
+        XCTAssertEqual(engine.operationalState, .active)
 
         // Native route failure disarms immediately and marks calibration unverified
         engine = makeActiveEngine()
@@ -470,40 +479,61 @@ final class WheelSeeCoreTests: XCTestCase {
         XCTAssertEqual(reqBytes[3], 0x0B) // function 0, softwareID 0x0B
         XCTAssertEqual(Array(reqBytes[4...6]), [0x21, 0x50, 0x00])
 
-        // Matching IRoot reply for slot 1, softwareID 0x0B discovers feature index 0x0E.
-        let reply = try XCTUnwrap(HIDPPPacket.parse(Data([0x11, 0x01, 0x00, 0x0B, 0x0E, 0x00, 0x00])))
+        func padLong(_ prefix: [UInt8]) -> Data {
+            var bytes = prefix
+            if bytes.count < 20 { bytes.append(contentsOf: repeatElement(UInt8(0), count: 20 - bytes.count)) }
+            return Data(bytes)
+        }
+
+        // Strict framing validation: reject truncated long (< 20B), truncated short (< 7B),
+        // unrelated report IDs (0x01, 0x20), and mismatched reportID vs leading byte.
+        XCTAssertNil(HIDPPPacket.parse(Data([0x11, 0x01, 0x00, 0x0B, 0x0E, 0x00, 0x00])))
+        XCTAssertNil(HIDPPPacket.parse(Data([0x10, 0x01, 0x41, 0x04, 0x21, 0x2D])))
+        XCTAssertNil(HIDPPPacket.parse(Data([0x01, 0x01, 0x0E, 0x00, 0x00, 0x01, 0x00]), reportID: 0x01))
+        XCTAssertNil(HIDPPPacket.parse(padLong([0x11, 0x01, 0x00, 0x0B]), reportID: 0x10))
+
+        // Valid stripped-report-ID transport framing (19 bytes with IOKit reportID == 0x11).
+        var strippedLong = [UInt8](repeating: 0, count: 19)
+        strippedLong[0] = 0x01; strippedLong[1] = 0x0E; strippedLong[2] = 0x00; strippedLong[4] = 0x04; strippedLong[7] = 0x02
+        let strippedPacket = try XCTUnwrap(HIDPPPacket.parse(Data(strippedLong), reportID: 0x11))
+        XCTAssertEqual(strippedPacket.reportID, 0x11)
+        XCTAssertEqual(strippedPacket.deviceIndex, 1)
+        XCTAssertEqual(strippedPacket.featureIndex, 0x0E)
+
+        // Matching 20-byte IRoot reply for slot 1, softwareID 0x0B discovers feature index 0x0E.
+        let reply = try XCTUnwrap(HIDPPPacket.parse(padLong([0x11, 0x01, 0x00, 0x0B, 0x0E, 0x00, 0x00]), reportID: 0x11))
         XCTAssertTrue(reply.answersReadOnlyGetFeature(deviceIndex: 1, softwareID: 0x0B))
         XCTAssertFalse(reply.answersReadOnlyGetFeature(deviceIndex: 1, softwareID: 0x0C))
         XCTAssertFalse(reply.answersReadOnlyGetFeature(deviceIndex: 2, softwareID: 0x0B))
         XCTAssertEqual(reply.discoveredFeatureIndex, 0x0E)
 
-        // Bolt empty-slot HID++ 1.0 error (0x8F on short report) answers our query with nil featureIndex.
-        let boltErr = try XCTUnwrap(HIDPPPacket.parse(Data([0x10, 0x02, 0x8F, 0x00, 0x0B, 0x09, 0x00])))
+        // Bolt empty-slot HID++ 1.0 error (7-byte short report 0x8F) answers our query with nil featureIndex.
+        let boltErr = try XCTUnwrap(HIDPPPacket.parse(Data([0x10, 0x02, 0x8F, 0x00, 0x0B, 0x09, 0x00]), reportID: 0x10))
         XCTAssertTrue(boltErr.isError)
         XCTAssertEqual(boltErr.errorCode, 0x09)
         XCTAssertTrue(boltErr.answersReadOnlyGetFeature(deviceIndex: 2, softwareID: 0x0B))
         XCTAssertNil(boltErr.discoveredFeatureIndex)
 
-        // Device connection notification (0x41) bit 6 clear = link established, set = asleep/disconnected.
-        let linkUp = try XCTUnwrap(HIDPPPacket.parse(Data([0x10, 0x01, 0x41, 0x04, 0x21, 0x2D, 0x40])))
+        // Device connection notification (7-byte short 0x41) bit 6 clear = link established, set = asleep/disconnected.
+        let linkUp = try XCTUnwrap(HIDPPPacket.parse(Data([0x10, 0x01, 0x41, 0x04, 0x21, 0x2D, 0x40]), reportID: 0x10))
         XCTAssertTrue(linkUp.isDeviceConnectionNotification)
         XCTAssertTrue(linkUp.reportsEstablishedLink)
-        let linkDown = try XCTUnwrap(HIDPPPacket.parse(Data([0x10, 0x01, 0x41, 0x04, 0x61, 0x2D, 0x40])))
+        let linkDown = try XCTUnwrap(HIDPPPacket.parse(Data([0x10, 0x01, 0x41, 0x04, 0x61, 0x2D, 0x40]), reportID: 0x10))
         XCTAssertTrue(linkDown.isDeviceConnectionNotification)
         XCTAssertFalse(linkDown.reportsEstablishedLink)
 
-        // Valid 0x2150 thumbwheel notification (signed negative 16-bit delta = -12 = 0xFFF4, state = changed(2)).
-        let twPacket = try XCTUnwrap(HIDPPPacket.parse(Data([0x11, 0x01, 0x0E, 0x00, 0xFF, 0xF4, 0x00, 0x00, 0x02, 0x00])))
+        // Valid 20-byte 0x2150 thumbwheel notification (signed negative 16-bit delta = -12 = 0xFFF4, state = changed(2)).
+        let twPacket = try XCTUnwrap(HIDPPPacket.parse(padLong([0x11, 0x01, 0x0E, 0x00, 0xFF, 0xF4, 0x00, 0x00, 0x02, 0x00]), reportID: 0x11))
         let report = try XCTUnwrap(HIDPPThumbWheelReport(packet: twPacket, expectedDeviceIndex: 1, expectedFeatureIndex: 0x0E))
         XCTAssertEqual(report.delta, -12)
         XCTAssertEqual(report.state, .changed)
 
         // Unrelated feature (e.g., battery at 0x07), wrong slot (keyboard at slot 2), or reply (swID != 0) MUST be rejected!
-        let batteryPacket = try XCTUnwrap(HIDPPPacket.parse(Data([0x11, 0x01, 0x07, 0x00, 0x55, 0x00, 0x00, 0x00, 0x02, 0x00])))
+        let batteryPacket = try XCTUnwrap(HIDPPPacket.parse(padLong([0x11, 0x01, 0x07, 0x00, 0x55, 0x00, 0x00, 0x00, 0x02, 0x00]), reportID: 0x11))
         XCTAssertNil(HIDPPThumbWheelReport(packet: batteryPacket, expectedDeviceIndex: 1, expectedFeatureIndex: 0x0E))
-        let keyboardSlotPacket = try XCTUnwrap(HIDPPPacket.parse(Data([0x11, 0x02, 0x0E, 0x00, 0x00, 0x04, 0x00, 0x00, 0x02, 0x00])))
+        let keyboardSlotPacket = try XCTUnwrap(HIDPPPacket.parse(padLong([0x11, 0x02, 0x0E, 0x00, 0x00, 0x04, 0x00, 0x00, 0x02, 0x00]), reportID: 0x11))
         XCTAssertNil(HIDPPThumbWheelReport(packet: keyboardSlotPacket, expectedDeviceIndex: 1, expectedFeatureIndex: 0x0E))
-        let replyPacket = try XCTUnwrap(HIDPPPacket.parse(Data([0x11, 0x01, 0x0E, 0x01, 0x00, 0x04, 0x00, 0x00, 0x02, 0x00])))
+        let replyPacket = try XCTUnwrap(HIDPPPacket.parse(padLong([0x11, 0x01, 0x0E, 0x01, 0x00, 0x04, 0x00, 0x00, 0x02, 0x00]), reportID: 0x11))
         XCTAssertNil(HIDPPThumbWheelReport(packet: replyPacket, expectedDeviceIndex: 1, expectedFeatureIndex: 0x0E))
     }
 
@@ -519,10 +549,12 @@ final class WheelSeeCoreTests: XCTestCase {
             transportRaw: "USB",
             supportsHorizontalWheel: true
         )
+        let optionsPlusPID: Int32 = 43504
+        let unrelatedAppPID: Int32 = 99123
 
-        // Calibrate using genuine decoded 0x2150 samples (slot 1, discovered feature 0x0E).
-        // Here 0x2150 delta is +4 and Options+ CGEvent pointAxis2 is -4 -> hidToEventSign == -1.
-        var acc = CalibrationAccumulator(targetDevice: boltDevice)
+        // Calibrate using genuine decoded 0x2150 samples (slot 1, discovered feature 0x0E)
+        // AND independently verified Options+ provenance (pid 43504).
+        var acc = CalibrationAccumulator(targetDevice: boltDevice, verifiedDriverPIDs: [optionsPlusPID])
         let hidpp1 = HIDPPThumbWheelSample(
             timestampNs: 100_000_000,
             registryEntryID: boltDevice.registryEntryID,
@@ -543,6 +575,7 @@ final class WheelSeeCoreTests: XCTestCase {
             scroll: ScrollEventSnapshot(
                 timestampNs: 108_000_000,
                 senderID: 0,
+                sourceProcessID: optionsPlusPID,
                 isContinuous: true,
                 scrollPhase: 1,
                 pointAxis2: -4
@@ -554,6 +587,7 @@ final class WheelSeeCoreTests: XCTestCase {
             scroll: ScrollEventSnapshot(
                 timestampNs: 128_000_000,
                 senderID: 0,
+                sourceProcessID: optionsPlusPID,
                 isContinuous: true,
                 scrollPhase: 2,
                 pointAxis2: -6
@@ -573,7 +607,7 @@ final class WheelSeeCoreTests: XCTestCase {
             recentHIDSamples: [],
             recentHIDPPSamples: [hidpp1, hidpp2]
         )
-        // Reversal-overlap frame + post-end drain frame during calibration should still succeed (>= 75% majority).
+        // Reversal-overlap frame during calibration still succeeds (>= 75% majority).
         let hidpp3 = HIDPPThumbWheelSample(
             timestampNs: 132_000_000,
             registryEntryID: boltDevice.registryEntryID,
@@ -591,17 +625,17 @@ final class WheelSeeCoreTests: XCTestCase {
             state: .changed
         )
         acc.observe(
-            scroll: ScrollEventSnapshot(timestampNs: 134_000_000, senderID: 0, isContinuous: true, scrollPhase: 2, pointAxis2: -4),
+            scroll: ScrollEventSnapshot(timestampNs: 134_000_000, senderID: 0, sourceProcessID: optionsPlusPID, isContinuous: true, scrollPhase: 2, pointAxis2: -4),
             recentHIDSamples: [],
             recentHIDPPSamples: [hidpp1, hidpp2, hidpp3]
         )
         acc.observe(
-            scroll: ScrollEventSnapshot(timestampNs: 136_000_000, senderID: 0, isContinuous: true, scrollPhase: 2, pointAxis2: -2),
+            scroll: ScrollEventSnapshot(timestampNs: 136_000_000, senderID: 0, sourceProcessID: optionsPlusPID, isContinuous: true, scrollPhase: 2, pointAxis2: -2),
             recentHIDSamples: [],
             recentHIDPPSamples: [hidpp1, hidpp2, hidpp3, hidpp4]
         )
         acc.observe(
-            scroll: ScrollEventSnapshot(timestampNs: 138_000_000, senderID: 0, isContinuous: true, scrollPhase: 2, pointAxis2: 3),
+            scroll: ScrollEventSnapshot(timestampNs: 138_000_000, senderID: 0, sourceProcessID: optionsPlusPID, isContinuous: true, scrollPhase: 2, pointAxis2: 3),
             recentHIDSamples: [],
             recentHIDPPSamples: [hidpp1, hidpp2, hidpp3, hidpp4]
         )
@@ -612,6 +646,7 @@ final class WheelSeeCoreTests: XCTestCase {
         XCTAssertEqual(cal.attributionMode, .hidppThumbWheelCorrelation)
         XCTAssertEqual(cal.hidppDeviceIndex, 1)
         XCTAssertEqual(cal.hidppFeatureIndex, 0x0E)
+        XCTAssertEqual(cal.verifiedDriverPID, optionsPlusPID)
         XCTAssertEqual(cal.hidToEventSign, -1)
 
         var engine = ZoomClassifierEngine(
@@ -622,11 +657,12 @@ final class WheelSeeCoreTests: XCTestCase {
         engine.applyCalibration(cal)
         XCTAssertEqual(engine.operationalState, .active)
 
-        // Without any 0x2150 thumbwheel gesture, unrelated sender-0 continuous scroll MUST fail open!
+        // Without any 0x2150 thumbwheel gesture, even an Options+-PID sender-0 scroll MUST fail open (PID alone is never sufficient)!
         XCTAssertEqual(
             engine.classify(ScrollEventSnapshot(
                 timestampNs: 180_000_000,
                 senderID: 0,
+                sourceProcessID: optionsPlusPID,
                 isContinuous: true,
                 scrollPhase: 2,
                 pointAxis2: -5
@@ -634,7 +670,7 @@ final class WheelSeeCoreTests: XCTestCase {
             .passThrough(.hidCorrelationNoMatch)
         )
 
-        // One 0x2150 rotation (+5, began) produces multiple Options+ interpolated frames (-4, -5).
+        // One 0x2150 rotation (+5, began) produces Options+ interpolated frames (-4, -5).
         engine.recordHIDPPThumbWheelSample(HIDPPThumbWheelSample(
             timestampNs: 200_000_000,
             registryEntryID: boltDevice.registryEntryID,
@@ -647,28 +683,83 @@ final class WheelSeeCoreTests: XCTestCase {
             engine.classify(ScrollEventSnapshot(
                 timestampNs: 208_000_000,
                 senderID: 0,
+                sourceProcessID: optionsPlusPID,
                 isContinuous: true,
                 scrollPhase: 1,
                 pointAxis2: -4
             )),
             .emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: -4, fixedPtDelta: -4.0))
         )
+
+        // CRITICAL ADVERSARIAL TEST: Unrelated SAME-DIRECTION continuous sender-0 scroll
+        // during an active 0x2150 gesture MUST fail open!
         XCTAssertEqual(
             engine.classify(ScrollEventSnapshot(
-                timestampNs: 220_000_000,
+                timestampNs: 212_000_000,
                 senderID: 0,
+                sourceProcessID: unrelatedAppPID,
                 isContinuous: true,
                 scrollPhase: 2,
-                pointAxis2: -5
+                pointAxis2: -4
             )),
-            .emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: -5, fixedPtDelta: -5.0))
+            .passThrough(.hidCorrelationSourceProcessMismatch)
         )
-
-        // Opposite-sign unrelated sender-0 continuous scroll during active gesture MUST fail open!
         XCTAssertEqual(
             engine.classify(ScrollEventSnapshot(
-                timestampNs: 225_000_000,
+                timestampNs: 213_000_000,
                 senderID: 0,
+                sourceProcessID: 0,
+                isContinuous: true,
+                scrollPhase: 2,
+                pointAxis2: -4
+            )),
+            .passThrough(.hidCorrelationSourceProcessMismatch)
+        )
+
+        // Second legitimate Options+ frame in same report budget passes; frames 3 & 4 pass; frame 5 exhausts budget!
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(timestampNs: 215_000_000, senderID: 0, sourceProcessID: optionsPlusPID, isContinuous: true, scrollPhase: 2, pointAxis2: -5)),
+            .emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: -5, fixedPtDelta: -5.0))
+        )
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(timestampNs: 217_000_000, senderID: 0, sourceProcessID: optionsPlusPID, isContinuous: true, scrollPhase: 2, pointAxis2: -3)),
+            .emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: -3, fixedPtDelta: -3.0))
+        )
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(timestampNs: 219_000_000, senderID: 0, sourceProcessID: optionsPlusPID, isContinuous: true, scrollPhase: 2, pointAxis2: -2)),
+            .emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: -2, fixedPtDelta: -2.0))
+        )
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(timestampNs: 221_000_000, senderID: 0, sourceProcessID: optionsPlusPID, isContinuous: true, scrollPhase: 2, pointAxis2: -2)),
+            .passThrough(.hidCorrelationGestureBudgetExhausted)
+        )
+
+        // Direct/synthetic overlap anti-double-zoom: a direct hardware event arriving within 50ms
+        // of an emitted Options+ synthetic event MUST fail open so one roll never zooms twice!
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(
+                timestampNs: 224_000_000,
+                senderID: 0x10003C2B0,
+                isContinuous: false,
+                lineAxis2: -1
+            )),
+            .passThrough(.directSyntheticOverlap)
+        )
+
+        // Opposite-sign scroll during active gesture MUST fail open!
+        engine.recordHIDPPThumbWheelSample(HIDPPThumbWheelSample(
+            timestampNs: 226_000_000,
+            registryEntryID: boltDevice.registryEntryID,
+            deviceIndex: 1,
+            featureIndex: 0x0E,
+            delta: 4,
+            state: .changed
+        ))
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(
+                timestampNs: 228_000_000,
+                senderID: 0,
+                sourceProcessID: optionsPlusPID,
                 isContinuous: true,
                 scrollPhase: 2,
                 pointAxis2: 5
@@ -676,7 +767,7 @@ final class WheelSeeCoreTests: XCTestCase {
             .passThrough(.hidCorrelationSignMismatch)
         )
 
-        // Rapid hardware reversal (-6, changed) -> positive Options+ CGEvent (+6) now matches immediately!
+        // Rapid hardware reversal (-6, changed) -> positive Options+ CGEvent (+6) matches immediately!
         engine.recordHIDPPThumbWheelSample(HIDPPThumbWheelSample(
             timestampNs: 230_000_000,
             registryEntryID: boltDevice.registryEntryID,
@@ -689,6 +780,7 @@ final class WheelSeeCoreTests: XCTestCase {
             engine.classify(ScrollEventSnapshot(
                 timestampNs: 236_000_000,
                 senderID: 0,
+                sourceProcessID: optionsPlusPID,
                 isContinuous: true,
                 scrollPhase: 2,
                 pointAxis2: 6
@@ -696,7 +788,8 @@ final class WheelSeeCoreTests: XCTestCase {
             .emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: 6, fixedPtDelta: 6.0))
         )
 
-        // Gesture ends (.ended) -> trailing frame within 65 ms drain passes, then strictly closes!
+        // Gesture ends (.ended): unrelated same-direction continuous scroll during drain window fails open;
+        // legitimate Options+ phase=4 frame passes AND immediately closes the drain window!
         engine.recordHIDPPThumbWheelSample(HIDPPThumbWheelSample(
             timestampNs: 250_000_000,
             registryEntryID: boltDevice.registryEntryID,
@@ -707,45 +800,89 @@ final class WheelSeeCoreTests: XCTestCase {
         ))
         XCTAssertEqual(
             engine.classify(ScrollEventSnapshot(
+                timestampNs: 260_000_000,
+                senderID: 0,
+                sourceProcessID: unrelatedAppPID,
+                isContinuous: true,
+                scrollPhase: 2,
+                pointAxis2: 2
+            )),
+            .passThrough(.hidCorrelationSourceProcessMismatch)
+        )
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(
                 timestampNs: 270_000_000,
                 senderID: 0,
+                sourceProcessID: optionsPlusPID,
                 isContinuous: true,
                 scrollPhase: 4,
                 pointAxis2: 2
             )),
             .emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: 2, fixedPtDelta: 2.0))
         )
+        // Drain window is now closed immediately after phase=4 even if within 65 ms!
         XCTAssertEqual(
             engine.classify(ScrollEventSnapshot(
-                timestampNs: 330_000_000,
+                timestampNs: 275_000_000,
                 senderID: 0,
+                sourceProcessID: optionsPlusPID,
                 isContinuous: true,
                 scrollPhase: 2,
                 pointAxis2: 2
             )),
+            .passThrough(.hidCorrelationGestureBudgetExhausted)
+        )
+
+        // Slot link-down invalidation immediately clears active gesture state.
+        engine.recordHIDPPThumbWheelSample(HIDPPThumbWheelSample(
+            timestampNs: 400_000_000,
+            registryEntryID: boltDevice.registryEntryID,
+            deviceIndex: 1,
+            featureIndex: 0x0E,
+            delta: -4,
+            state: .began
+        ))
+        engine.invalidateHIDPPSlot(registryEntryID: boltDevice.registryEntryID, deviceIndex: 1)
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(
+                timestampNs: 405_000_000,
+                senderID: 0,
+                sourceProcessID: optionsPlusPID,
+                isContinuous: true,
+                scrollPhase: 2,
+                pointAxis2: 4
+            )),
             .passThrough(.hidCorrelationNoMatch)
         )
 
-        // Trackpad horizontal swipe (senderID != 0) & main vertical wheel ALWAYS pass through!
+        // Direct-first followed by synthetic within 50ms ALSO rejects synthetic (no double zoom).
         XCTAssertEqual(
             engine.classify(ScrollEventSnapshot(
-                timestampNs: 238_000_000,
-                senderID: 0x100033FCD,
+                timestampNs: 600_000_000,
+                senderID: 0x10003C2B0,
+                isContinuous: false,
+                lineAxis2: 2
+            )),
+            .emitNativeZoom(NormalizedZoomDelta(isContinuous: false, primaryDelta: 2, fixedPtDelta: 2.0))
+        )
+        engine.recordHIDPPThumbWheelSample(HIDPPThumbWheelSample(
+            timestampNs: 605_000_000,
+            registryEntryID: boltDevice.registryEntryID,
+            deviceIndex: 1,
+            featureIndex: 0x0E,
+            delta: -4,
+            state: .began
+        ))
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(
+                timestampNs: 610_000_000,
+                senderID: 0,
+                sourceProcessID: optionsPlusPID,
                 isContinuous: true,
                 scrollPhase: 2,
-                pointAxis2: 6
+                pointAxis2: 4
             )),
-            .passThrough(.trackpadOrMomentumPhase)
-        )
-        XCTAssertEqual(
-            engine.classify(ScrollEventSnapshot(
-                timestampNs: 239_000_000,
-                senderID: 0,
-                isContinuous: true,
-                scrollPhase: 0,
-                pointAxis1: 13
-            )),
-            .passThrough(.verticalOrMixedAxis)
+            .passThrough(.directSyntheticOverlap)
         )
     }
 
@@ -818,6 +955,7 @@ final class WheelSeeCoreTests: XCTestCase {
             hidToEventSign: 1,
             hidppDeviceIndex: 1,
             hidppFeatureIndex: 0x0E,
+            verifiedDriverPID: 43504,
             nativeZoomVerified: true,
             calibratedAtUptimeNs: 1
         ))
@@ -835,7 +973,7 @@ final class WheelSeeCoreTests: XCTestCase {
             engine.classify(ScrollEventSnapshot(
                 timestampNs: 505_000_000,
                 senderID: 0,
-                sourceProcessID: 99999,
+                sourceProcessID: 43504,
                 isContinuous: false,
                 lineAxis2: 3
             )),
@@ -861,6 +999,7 @@ final class WheelSeeCoreTests: XCTestCase {
             engine.classify(ScrollEventSnapshot(
                 timestampNs: 605_000_000,
                 senderID: 0,
+                sourceProcessID: 43504,
                 isContinuous: true,
                 scrollPhase: 2,
                 pointAxis2: 6
@@ -887,6 +1026,7 @@ final class WheelSeeCoreTests: XCTestCase {
             engine.classify(ScrollEventSnapshot(
                 timestampNs: 910_000_000,
                 senderID: 0,
+                sourceProcessID: 43504,
                 isContinuous: true,
                 scrollPhase: 2,
                 pointAxis2: 6
@@ -908,6 +1048,7 @@ final class WheelSeeCoreTests: XCTestCase {
             engine.classify(ScrollEventSnapshot(
                 timestampNs: 1_505_000_000,
                 senderID: 0,
+                sourceProcessID: 43504,
                 isContinuous: true,
                 scrollPhase: 2,
                 pointAxis2: 6

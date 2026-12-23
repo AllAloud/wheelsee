@@ -20,6 +20,9 @@ public enum PassThroughReason: String, Sendable, Equatable {
     case duplicateReceiverAmbiguous
     case hidCorrelationConcurrentVerticalActivity
     case hidCorrelationNonContinuousSynthetic
+    case hidCorrelationSourceProcessMismatch
+    case hidCorrelationGestureBudgetExhausted
+    case directSyntheticOverlap
 }
 
 /// Deterministic decision produced by `ZoomClassifierEngine.classify(_:)`.
@@ -189,6 +192,9 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
     public private(set) var counters: ClassificationCounters
     public private(set) var isSleeping: Bool = false
     public private(set) var isSessionInactive: Bool = false
+    /// Anti-double-zoom timestamps guarding against simultaneous direct + synthetic streams.
+    private var lastDirectHorizontalEmitNs: UInt64 = 0
+    private var lastSyntheticHorizontalEmitNs: UInt64 = 0
 
     /// Explicit suspension flag preventing periodic recovery from re-arming the tap
     /// while the Mac is asleep or the user's macOS login session is inactive.
@@ -310,7 +316,8 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
     @discardableResult
     public mutating func tryAutoRebind(
         nowUptimeNs: UInt64,
-        currentOSVersion: String? = nil
+        currentOSVersion: String? = nil,
+        verifiedDriverPID: Int32? = nil
     ) -> Bool {
         guard !isSuspended,
               calibration == nil,
@@ -328,6 +335,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             return false
         }
 
+        var resolvedDriverPID: Int32? = nil
         switch saved.attributionMode {
         case .directSenderID:
             break
@@ -337,6 +345,11 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
                   saved.hidppFeatureIndex != nil else {
                 return false
             }
+            let candidatePID = verifiedDriverPID ?? saved.verifiedDriverPID
+            guard let pid = candidatePID, pid > 0 else {
+                return false
+            }
+            resolvedDriverPID = pid
         case .boundedHIDCorrelation:
             return false
         }
@@ -382,6 +395,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             hidToEventSign: saved.hidToEventSign,
             hidppDeviceIndex: saved.hidppDeviceIndex,
             hidppFeatureIndex: saved.hidppFeatureIndex,
+            verifiedDriverPID: resolvedDriverPID,
             nativeZoomVerified: true,
             calibratedAtUptimeNs: nowUptimeNs,
             postDestination: saved.postDestination,
@@ -395,6 +409,8 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         normalizer.reset()
         hidBuffer.clear()
         hidppTracker.clear()
+        lastDirectHorizontalEmitNs = 0
+        lastSyntheticHorizontalEmitNs = 0
 
         switch reason {
         case .userDisabled:
@@ -428,6 +444,9 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             calibration = nil
             recomputeOperationalState()
         case .permissionRevoked:
+            // Clear stale active calibration on permission revocation so WheelSee
+            // rearms only after fresh verified live device identity on re-grant.
+            calibration = nil
             operationalState = .permissionRequired(permissions)
         case .tapDisabledRepeatedly:
             preferences.isEnabled = false
@@ -486,6 +505,10 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
 
     public mutating func recordHIDPPThumbWheelSample(_ sample: HIDPPThumbWheelSample) {
         hidppTracker.record(sample)
+    }
+
+    public mutating func invalidateHIDPPSlot(registryEntryID: UInt64, deviceIndex: UInt8) {
+        hidppTracker.invalidateSlot(registryEntryID: registryEntryID, deviceIndex: deviceIndex)
     }
 
     public mutating func recomputeOperationalState() {
@@ -629,12 +652,27 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         case .hidppThumbWheelCorrelation:
             if snapshot.senderID != 0 {
                 // If an event carries a positive hardware senderID (e.g., driver stopped or
-                // trackpad/other mouse), require an exact phaseless match on the selected device.
+                // trackpad/other mouse), require an exact phaseless match on the selected device
+                // AND reject if a synthetic Options+ event was just emitted (prevent double zoom).
                 guard snapshot.scrollPhase == 0 && cal.matchesSenderID(snapshot.senderID) else {
                     counters.passedThrough &+= 1
                     return .passThrough(.unselectedOrUnknownSender)
                 }
+                if lastSyntheticHorizontalEmitNs != 0,
+                   snapshot.timestampNs >= lastSyntheticHorizontalEmitNs,
+                   (snapshot.timestampNs - lastSyntheticHorizontalEmitNs) <= otherDeviceSilenceWindowNs {
+                    counters.passedThrough &+= 1
+                    return .passThrough(.directSyntheticOverlap)
+                }
+                lastDirectHorizontalEmitNs = snapshot.timestampNs
             } else {
+                // Reject synthetic stream if a direct hardware event just fired (prevent double zoom).
+                if lastDirectHorizontalEmitNs != 0,
+                   snapshot.timestampNs >= lastDirectHorizontalEmitNs,
+                   (snapshot.timestampNs - lastDirectHorizontalEmitNs) <= otherDeviceSilenceWindowNs {
+                    counters.passedThrough &+= 1
+                    return .passThrough(.directSyntheticOverlap)
+                }
                 // Options+ synthetic horizontal scroll is continuous; discrete sender-0 synthetic
                 // events from other tools must pass through untouched.
                 guard snapshot.isContinuous else {
@@ -644,6 +682,14 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
                 guard let devIdx = cal.hidppDeviceIndex, let featIdx = cal.hidppFeatureIndex else {
                     counters.passedThrough &+= 1
                     return .passThrough(.missingCalibration)
+                }
+                // Require independently verified Options+ driver provenance alongside genuine 0x2150
+                // evidence so unrelated same-direction continuous sender-0 scrolls fail open.
+                guard let expectedPID = cal.verifiedDriverPID,
+                      expectedPID > 0,
+                      snapshot.sourceProcessID == expectedPID else {
+                    counters.passedThrough &+= 1
+                    return .passThrough(.hidCorrelationSourceProcessMismatch)
                 }
                 // Fail open whenever multiple receivers/devices with the same VID/PID are attached.
                 let sameModelCount = connectedDevices.values.reduce(into: 0) { count, dev in
@@ -677,24 +723,28 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
                     counters.passedThrough &+= 1
                     return .passThrough(.hidCorrelationConcurrentVerticalActivity)
                 }
-                switch hidppTracker.evaluate(
+                switch hidppTracker.consumeIfMatched(
                     registryEntryID: cal.registryEntryID,
                     deviceIndex: devIdx,
                     featureIndex: featIdx,
                     eventTimestampNs: snapshot.timestampNs,
                     eventDelta: authoritative.value,
+                    isGestureEndPhase: snapshot.scrollPhase == 4,
                     hidToEventSign: cal.hidToEventSign,
                     activeReportWindowNs: hidppActiveWindowNs,
                     postEndDrainWindowNs: hidppPostEndDrainWindowNs
                 ) {
                 case .matched:
-                    break
+                    lastSyntheticHorizontalEmitNs = snapshot.timestampNs
                 case .noActiveGesture:
                     counters.passedThrough &+= 1
                     return .passThrough(.hidCorrelationNoMatch)
                 case .signMismatch:
                     counters.passedThrough &+= 1
                     return .passThrough(.hidCorrelationSignMismatch)
+                case .budgetExhausted:
+                    counters.passedThrough &+= 1
+                    return .passThrough(.hidCorrelationGestureBudgetExhausted)
                 }
             }
         }

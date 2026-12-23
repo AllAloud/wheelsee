@@ -44,16 +44,16 @@ if otool -L "$MACOS_DIR/WheelSee" | tail -n +2 | grep -Ev '^\s*(/System/Library/
 fi
 
 echo "== Code signing (identity: $SIGN_IDENTITY) =="
-SIGNING_TIER="AD-HOC (LOCAL DEV/TESTING ONLY — NOT DISTRIBUTABLE)"
+SIGNING_TIER="AD-HOC SIGNED (NOT APPLE-NOTARIZED — APPROVED FOR FREE 0.1.0 DISTRIBUTION)"
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
     codesign --force --sign - --entitlements "$ROOT_DIR/Resources/WheelSee.entitlements" "$APP_BUNDLE"
-    echo "NOTE: Built with ad-hoc signature for local development/testing only (NOT a notarized release)."
+    echo "NOTE: Built with ad-hoc signature (not Apple-notarized). See README for Gatekeeper guidance and building from source."
 else
     codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" --entitlements "$ROOT_DIR/Resources/WheelSee.entitlements" "$APP_BUNDLE"
     if [[ "$SIGN_IDENTITY" == *"Developer ID Application"* ]]; then
         SIGNING_TIER="DEVELOPER ID SIGNED (UNNOTARIZED)"
     else
-        SIGNING_TIER="DEVELOPMENT SIGNED (LOCAL ONLY — NOT DISTRIBUTABLE)"
+        SIGNING_TIER="LOCAL DEVELOPMENT SIGNED (NOT APPLE-NOTARIZED)"
     fi
 fi
 

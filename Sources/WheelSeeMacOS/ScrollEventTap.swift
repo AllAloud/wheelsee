@@ -64,9 +64,10 @@ public final class ScrollEventTap: @unchecked Sendable {
     private var generation: UInt64 = 0
     private var state: LifecycleState = .stopped
     private var histogram = LatencyHistogram(capacity: 4096)
-    /// Test-only hooks to deterministically exercise start/stop cancellation races.
+    /// Test-only hooks to deterministically exercise start/stop/in-flight cancellation races.
     internal var preCreateDelayForTesting: TimeInterval = 0
     internal var postCreateDelayForTesting: TimeInterval = 0
+    internal var emitOverrideForTesting: ((NormalizedZoomDelta) -> NativeZoomEmitResult)?
 
     private let classifyHandler: EventCallback
     private let diagnosticObserver: DiagnosticObserver?
@@ -281,11 +282,38 @@ public final class ScrollEventTap: @unchecked Sendable {
 
         let waitResult = ready.wait(timeout: .now() + max(0.01, timeoutSeconds))
         if waitResult == .timedOut {
-            // Cancel in-flight tap creation so a slow tapCreate can never leak an orphaned tap.
-            stop()
+            // Cancel ONLY this generation so a timeout never clobbers a newer overlapping start.
+            cancelGeneration(myGen)
             return false
         }
         return created.get()
+    }
+
+    private func cancelGeneration(_ targetGen: UInt64) {
+        let (port, rl, stopped, worker): (CFMachPort?, CFRunLoop?, DispatchSemaphore?, Thread?) = lock.withLock {
+            guard generation == targetGen else {
+                return (nil, nil, nil, nil)
+            }
+            generation &+= 1
+            state = .stopped
+            let currentPort = machPort
+            let currentRL = runLoop
+            let currentStopped = stoppedSemaphore
+            let currentWorker = workerThread
+            machPort = nil
+            runLoop = nil
+            runLoopSource = nil
+            return (currentPort, currentRL, currentStopped, currentWorker)
+        }
+        if let port {
+            CGEvent.tapEnable(tap: port, enable: false)
+        }
+        if let rl {
+            CFRunLoopStop(rl)
+        }
+        if let stopped, Thread.current !== worker {
+            _ = stopped.wait(timeout: .now() + 1.0)
+        }
     }
 
     public func stop() {
@@ -323,6 +351,13 @@ public final class ScrollEventTap: @unchecked Sendable {
         lock.withLock { state == .running(candidateGeneration) }
     }
 
+    internal func forceRunningStateForTesting(generation testGen: UInt64) {
+        lock.withLock {
+            self.generation = testGen
+            self.state = .running(testGen)
+        }
+    }
+
     internal func handleTapEvent(
         generation eventGeneration: UInt64,
         proxy: CGEventTapProxy?,
@@ -330,10 +365,7 @@ public final class ScrollEventTap: @unchecked Sendable {
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
         // Fail open immediately if this tap is stopping, stopped, or belongs to a stale generation.
-        let activePort: CFMachPort? = lock.withLock {
-            state == .running(eventGeneration) ? machPort : nil
-        }
-        guard activePort != nil else {
+        guard isCurrentRunningGeneration(eventGeneration) else {
             return Unmanaged.passUnretained(event)
         }
 
@@ -343,7 +375,7 @@ public final class ScrollEventTap: @unchecked Sendable {
             if allowReenable, let port = lock.withLock({ state == .running(eventGeneration) ? machPort : nil }) {
                 CGEvent.tapEnable(tap: port, enable: true)
             } else {
-                stop()
+                cancelGeneration(eventGeneration)
             }
             return Unmanaged.passUnretained(event)
         }
@@ -366,6 +398,13 @@ public final class ScrollEventTap: @unchecked Sendable {
         }
 
         let decision = classifyHandler(snapshot)
+
+        // Re-verify owning generation right before emitting or consuming so an in-flight
+        // callback interrupted by stop() or restart can NEVER emit or consume an event.
+        guard isCurrentRunningGeneration(eventGeneration) else {
+            return Unmanaged.passUnretained(event)
+        }
+
         let result: Unmanaged<CGEvent>?
 
         switch decision {
@@ -373,12 +412,12 @@ public final class ScrollEventTap: @unchecked Sendable {
             result = Unmanaged.passUnretained(event)
 
         case .absorbSubUnitCarry:
-            result = nil
+            result = isCurrentRunningGeneration(eventGeneration) ? nil : Unmanaged.passUnretained(event)
 
         case .emitNativeZoom(let delta):
-            let emitOutcome = zoomAdapter.emit(delta: delta)
+            let emitOutcome = emitOverrideForTesting?(delta) ?? zoomAdapter.emit(delta: delta)
             if emitOutcome.succeeded {
-                result = nil
+                result = isCurrentRunningGeneration(eventGeneration) ? nil : Unmanaged.passUnretained(event)
             } else {
                 // Fail open: pass original event untouched and disarm immediately.
                 emitFailureHandler(emitOutcome.reason ?? "Native zoom emit failed")

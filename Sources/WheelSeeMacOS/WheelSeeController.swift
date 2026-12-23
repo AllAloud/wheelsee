@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CWheelSeeSPI
+import Darwin
 import Foundation
 import WheelSeeCore
 
@@ -118,6 +119,11 @@ public final class WheelSeeController: ObservableObject {
                             bundle.recentHIDPPSamples.append(sample)
                         }
                     }
+                },
+                onHIDPPSlotLinkChanged: { regID, slot, _ in
+                    storage.withLock { bundle in
+                        bundle.engine.invalidateHIDPPSlot(registryEntryID: regID, deviceIndex: slot)
+                    }
                 }
             )
             _ = monitor.start()
@@ -185,11 +191,13 @@ public final class WheelSeeController: ObservableObject {
 
         var updated = preferences
         updated.isEnabled = true
+        let verifiedDriverPID = Self.resolveVerifiedOptionsPlusAgentPIDs().first
         engineStorage.withLock { bundle in
             bundle.engine.updatePreferences(updated)
             _ = bundle.engine.tryAutoRebind(
                 nowUptimeNs: DispatchTime.now().uptimeNanoseconds,
-                currentOSVersion: NativeZoomAdapter.currentOSVersionString
+                currentOSVersion: NativeZoomAdapter.currentOSVersionString,
+                verifiedDriverPID: verifiedDriverPID
             )
         }
         syncPublishedState()
@@ -333,6 +341,7 @@ public final class WheelSeeController: ObservableObject {
                 && $0.productID == liveDevice.productID
         }.count > 1
 
+        let verifiedDriverPIDs = Self.resolveVerifiedOptionsPlusAgentPIDs()
         engineStorage.withLock { bundle in
             var prefs = bundle.engine.preferences
             prefs.isEnabled = false
@@ -340,7 +349,8 @@ public final class WheelSeeController: ObservableObject {
             bundle.recentHIDPPSamples.removeAll(keepingCapacity: true)
             bundle.calibrationAccumulator = CalibrationAccumulator(
                 targetDevice: liveDevice,
-                hasDuplicateVendorProductDevices: hasDuplicateReceivers
+                hasDuplicateVendorProductDevices: hasDuplicateReceivers,
+                verifiedDriverPIDs: verifiedDriverPIDs
             )
         }
 
@@ -456,6 +466,7 @@ public final class WheelSeeController: ObservableObject {
 
     public func refreshPermissions() {
         let previouslyHadIM = permissions.inputMonitoringGranted
+        let previouslyAuthorized = permissions.isAuthorizedForActiveTap
         let requiresIM: Bool = engineStorage.withLock { bundle in
             let activeMode = bundle.engine.calibration?.attributionMode
             let savedMode = bundle.engine.preferences.isEnabled
@@ -480,6 +491,11 @@ public final class WheelSeeController: ObservableObject {
             existingHID.stop()
             _ = existingHID.start()
             handleDevicesChanged(existingHID.currentDevices())
+        } else if !previouslyAuthorized && perms.isAuthorizedForActiveTap {
+            // Permission transitioned from revoked -> granted: force fresh live device
+            // discovery & HID++ rediscovery before attempting to rearm.
+            hidMonitor?.rediscoverHIDPPFeatures()
+            refreshLiveDeviceSnapshotAndRecover()
         } else {
             refreshConnectedDevicesIfNeeded()
         }
@@ -579,6 +595,7 @@ public final class WheelSeeController: ObservableObject {
     private func handleDevicesChanged(_ devices: [DeviceFingerprint]) {
         let newIDs = Set(devices.map(\.registryEntryID))
         let currentOS = NativeZoomAdapter.currentOSVersionString
+        let verifiedDriverPID = Self.resolveVerifiedOptionsPlusAgentPIDs().first
         let rebound: Bool = engineStorage.withLock { bundle in
             let existingIDs = Set(bundle.engine.connectedDevices.keys)
             for removed in existingIDs.subtracting(newIDs) {
@@ -589,7 +606,8 @@ public final class WheelSeeController: ObservableObject {
             }
             return bundle.engine.tryAutoRebind(
                 nowUptimeNs: DispatchTime.now().uptimeNanoseconds,
-                currentOSVersion: currentOS
+                currentOSVersion: currentOS,
+                verifiedDriverPID: verifiedDriverPID
             )
         }
         connectedDevices = devices
@@ -654,13 +672,15 @@ public final class WheelSeeController: ObservableObject {
 
     private func attemptSafeRecoveryIfEligible() {
         let currentOS = NativeZoomAdapter.currentOSVersionString
+        let verifiedDriverPID = Self.resolveVerifiedOptionsPlusAgentPIDs().first
         let (suspended, rebound): (Bool, Bool) = engineStorage.withLock { bundle in
             guard !bundle.engine.isSuspended else {
                 return (true, false)
             }
             let didRebind = bundle.engine.tryAutoRebind(
                 nowUptimeNs: DispatchTime.now().uptimeNanoseconds,
-                currentOSVersion: currentOS
+                currentOSVersion: currentOS,
+                verifiedDriverPID: verifiedDriverPID
             )
             return (false, didRebind)
         }
@@ -698,6 +718,34 @@ public final class WheelSeeController: ObservableObject {
             }
         }
         syncPublishedState()
+    }
+
+    /// Off-hot-path helper that resolves the Unix PID(s) of a running Logitech Options+
+    /// agent (`logioptionsplus_agent`) via Darwin `proc_listallpids` + `proc_pidpath`.
+    /// Used strictly as an additional provenance check alongside genuine HID++ 0x2150
+    /// thumbwheel notifications — never sufficient for attribution on its own.
+    internal static func resolveVerifiedOptionsPlusAgentPIDs() -> Set<Int32> {
+        let byteCount = proc_listallpids(nil, 0)
+        guard byteCount > 0 else { return [] }
+        let pidCount = Int(byteCount) / MemoryLayout<pid_t>.size
+        var pids = [pid_t](repeating: 0, count: pidCount + 32)
+        let filledBytes = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+        guard filledBytes > 0 else { return [] }
+        let actualCount = Int(filledBytes) / MemoryLayout<pid_t>.size
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        var verified: Set<Int32> = []
+        for i in 0..<actualCount {
+            let pid = pids[i]
+            guard pid > 0 else { continue }
+            let len = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+            guard len > 0 else { continue }
+            let path = String(cString: pathBuf)
+            if path.hasSuffix("/logioptionsplus_agent")
+                && path.contains("/Library/Application Support/Logitech") {
+                verified.insert(pid)
+            }
+        }
+        return verified
     }
 
     private func syncPublishedState() {
