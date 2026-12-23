@@ -1,0 +1,147 @@
+name: Build WheelSee release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Validate stable version tag
+        id: version
+        shell: bash
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected a stable version tag, for example v0.1.0."
+            exit 1
+          fi
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Validate OpenSpec
+        run: npx --yes @fission-ai/openspec@1.13.0 validate --all --strict --no-interactive
+
+  build:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      WHEELSEE_VERSION: ${{ needs.validate.outputs.version }}
+      WHEELSEE_BUILD_NUMBER: ${{ github.run_number }}
+      EXPECTED_ARCH: ${{ matrix.arch }}
+      CODESIGN_IDENTITY: '-'
+      NOTARY_PROFILE: ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check architecture
+        run: test "$(uname -m)" = "$EXPECTED_ARCH"
+      - name: Build and test
+        run: ./scripts/build-and-test.sh
+      - name: Verify provenance and package
+        run: |
+          ./scripts/verify-repo.sh --no-openspec
+          test -s assets/WheelSee.icns
+          ./scripts/package-app.sh
+      - name: Verify final ZIP and write checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset="WheelSee-$WHEELSEE_VERSION-$EXPECTED_ARCH.zip"
+          check="$(mktemp -d)"
+          ditto -x -k "build/$asset" "$check"
+          app="$check/WheelSee.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          test "$(lipo -archs "$app/Contents/MacOS/WheelSee")" = "$EXPECTED_ARCH"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$WHEELSEE_VERSION"
+          test -s "$app/Contents/Resources/WheelSee.icns"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIconFile' "$app/Contents/Info.plist")" = WheelSee.icns
+          test -f "$app/Contents/Resources/LICENSE"
+          test -f "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
+          mkdir -p release
+          cp "build/$asset" release/
+          (cd release && shasum -a 256 "$asset" > "$asset.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
+
+  draft-release:
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release
+      - name: Verify both architecture assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release
+          for arch in arm64 x86_64; do
+            asset="WheelSee-$VERSION-$arch.zip"
+            test -s "$asset"
+            sha256sum --check "$asset.sha256"
+          done
+          sha256sum "WheelSee-$VERSION-arm64.zip" "WheelSee-$VERSION-x86_64.zip" > SHA256SUMS.txt
+      - name: Create or update owner-reviewed draft release
+        shell: bash
+        run: |
+          set -euo pipefail
+          assets=(release/WheelSee-"$VERSION"-arm64.zip release/WheelSee-"$VERSION"-x86_64.zip release/SHA256SUMS.txt)
+          if disposition="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [[ "$disposition" != true ]]; then
+              echo "::error::Refusing to overwrite assets on a published release."
+              exit 1
+            fi
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            cat > release-notes.md <<'NOTES'
+          ## Downloads
+
+          - **Apple Silicon (M-series):** choose the arm64 ZIP.
+          - **Intel Mac:** choose the x86_64 ZIP.
+          - Verify downloads using SHA256SUMS.txt.
+
+          These builds are ad-hoc signed and not Apple-notarized. macOS Gatekeeper
+          may block downloaded apps; see the repository README for source-build
+          instructions. No system-wide security changes are required.
+
+          Maintainer: review qualification and compatibility claims before publishing this draft.
+          NOTES
+            gh release create "$TAG" "${assets[@]}" --draft --verify-tag --title "WheelSee $VERSION" --notes-file release-notes.md
+          fi

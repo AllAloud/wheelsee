@@ -100,7 +100,7 @@ Have a different thumbwheel mouse? [Open a compatibility report](https://github.
 
 - [Product strategy](docs/product-strategy.md) · [Architecture](docs/architecture.md) · [Architecture decisions](openspec/adr/README.md)
 - [Active OpenSpec change](openspec/changes/implement-native-thumbwheel-zoom/proposal.md) · [Qualification plan](docs/qualification/hardware-test-plan.md)
-- [Contributing](CONTRIBUTING.md) · [Source admission](docs/research/source-admission.md) · [Security and privacy](SECURITY.md)
+- [Release workflow](docs/release-workflow.md) · [Contributing](CONTRIBUTING.md) · [Source admission](docs/research/source-admission.md) · [Security and privacy](SECURITY.md)
 
 ## License
 
