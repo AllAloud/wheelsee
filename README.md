@@ -8,12 +8,12 @@ WheelSee is part of the [AllAloud](https://github.com/AllAloud) accessibility ec
 
 ## Status
 
-**Pre-release candidate (`HOLD` pending attended single-mouse qualification on the HID++ 2.0 `0x2150` Options+ candidate and Developer ID signing/notarization).**
+**Release candidate ready for independent review (`HOLD` for public distribution pending Developer ID signing/notarization and owner signoff).**
 
-- **Target 0.1.0 configuration (Logitech MX Master 4 on macOS)**:
-  - **Logi Bolt USB Receiver + Logi Options+** *(mandatory 0.1.0 coexistence)*: WheelSee opens the Logitech HID++ 2.0 vendor collection nonexclusively (`kIOHIDOptionsTypeNone`), discovers the mouse's `0x2150` thumbwheel feature index via read-only `IRoot.getFeature(0x2150)` queries (zero configuration or diversion writes), and correlates decoded `0x2150` rotation notifications (signed delta, direction, and gesture state) with Options+-generated continuous horizontal scroll events. Requires **Accessibility** and **Input Monitoring** permissions while keeping all Options+ features intact.
-  - **Logi Bolt USB Receiver (Driver-free)**: uses positive hardware `directSenderID` attribution via DriverKit descendant `IOHIDEventService` (requires **Accessibility** permission only).
-  - **Not in 0.1.0 scope (`NOT RUN`)**: OpenLogi, other mouse models, and Bluetooth (unless separately qualified during the attended session).
+- **Attended-verified on `MacBookPro18,2` (M1 Max, macOS `27.2.1` build `26B131`) with Logitech MX Master 4**:
+  - **Logi Bolt USB Receiver + Logi Options+ `3.10.1050079`** *(mandatory 0.1.0 coexistence — **PASS**)*: WheelSee opens the Logitech HID++ 2.0 vendor collection nonexclusively (`kIOHIDOptionsTypeNone`), discovers the mouse's `0x2150` thumbwheel feature index (`slot=2, feat=0x13`) via strictly read-only `IRoot.getFeature(0x2150)` queries (zero configuration or diversion writes), and correlates decoded `0x2150` rotation notifications (signed delta, direction, and gesture state) with Options+-generated continuous horizontal scroll events (`hidppThumbWheelCorrelation`). Requires **Accessibility** and **Input Monitoring** permissions while keeping all Options+ features intact. Measured idle CPU average: `0.24%` (`106.6 MiB` RSS); 1h05m live soak showed zero RSS growth (`103.4 → 101.8 MiB`).
+  - **Logi Bolt USB Receiver (Driver-free)** *(**PASS**)*: uses positive hardware `directSenderID` attribution via DriverKit descendant `IOHIDEventService` (requires **Accessibility** permission only).
+  - **Not in 0.1.0 scope (`NOT RUN`)**: Bluetooth, OpenLogi, and other mouse models.
 - See [2026-12-23 qualification receipt](docs/qualification/2026-12-23-wheelsee-0.1.0-qualification-receipt.md) and [2026-12-22 feasibility receipt](docs/qualification/2026-12-22-mx-master-4-qualification-receipt.md).
 
 ## Build, test, and package locally (macOS 13+ / Swift 5.10+)

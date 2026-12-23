@@ -208,6 +208,7 @@ public struct CalibrationAccumulator: Sendable, Equatable {
     public private(set) var discoveredHIDPPDeviceIndex: UInt8?
     public private(set) var discoveredHIDPPFeatureIndex: UInt8?
     public private(set) var ambiguousEvents: Int = 0
+    private var preDiscoveryGraceCount: Int = 0
     public let correlationWindowNs: UInt64
     public let hidppCorrelationWindowNs: UInt64
 
@@ -335,13 +336,14 @@ public struct CalibrationAccumulator: Sendable, Equatable {
             return
         }
 
-        // Ignore unmatched trailing gesture-end frames (phase == 4) or initial frames arriving
-        // before lazy HID++ discovery completes; genuine foreign-device, vertical-wheel,
-        // duplicate-receiver, and sign conflicts are caught and counted as ambiguous above.
+        // Ignore unmatched trailing gesture-end frames (phase == 4) or at most 2 initial frames
+        // arriving before lazy HID++ discovery completes; genuine conflicts or missing HID++
+        // samples always surface as ambiguousEvents.
         if scroll.scrollPhase == 4 && hidppThumbWheelMatches > 0 {
             return
         }
-        if hidppThumbWheelMatches == 0 && !hasDuplicateVendorProductDevices && scroll.isContinuous && isAllowedSyntheticPhase {
+        if hidppThumbWheelMatches == 0 && preDiscoveryGraceCount < 2 && !hasDuplicateVendorProductDevices && scroll.isContinuous && isAllowedSyntheticPhase {
+            preDiscoveryGraceCount += 1
             return
         }
 

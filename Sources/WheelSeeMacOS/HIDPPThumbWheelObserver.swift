@@ -48,6 +48,7 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
     private var thumbWheelFeatureBySlot: [UInt8: UInt8] = [:]
     /// Per-slot throttle timestamp (uptime ns) for lazy discovery retries when a mouse wakes up.
     private var lastDiscoveryAttemptNsBySlot: [UInt8: UInt64] = [:]
+    private var deviceOpenedBySession = false
     private var active = true
 
     private let resolveRegistryID: @Sendable (Int, Int, UInt32) -> UInt64?
@@ -91,7 +92,18 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
         buffer.deallocate()
     }
 
-    func registerAndDiscover() {
+    @discardableResult
+    func registerAndDiscover(openDeviceIndividually: Bool = false) -> Bool {
+        if openDeviceIndividually {
+            let openRes = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
+            guard openRes == kIOReturnSuccess else {
+                return false
+            }
+            deviceOpenedBySession = true
+            if let rl = CFRunLoopGetCurrent() {
+                IOHIDDeviceScheduleWithRunLoop(device, rl, CFRunLoopMode.defaultMode.rawValue)
+            }
+        }
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         IOHIDDeviceRegisterInputReportCallback(
             device,
@@ -101,19 +113,25 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
             ctx
         )
         triggerDiscovery(slots: isReceiver ? [1, 2, 3, 4, 5, 6] : [0xFF, 1, 2, 3, 4, 5, 6])
+        return true
     }
 
     func invalidate() {
-        let pendingToWake: PendingDiscovery? = lock.withLock {
+        let (pendingToWake, wasOpened): (PendingDiscovery?, Bool) = lock.withLock {
             active = false
             thumbWheelFeatureBySlot.removeAll()
             lastDiscoveryAttemptNsBySlot.removeAll()
             let p = pendingDiscovery
             pendingDiscovery = nil
-            return p
+            let opened = deviceOpenedBySession
+            deviceOpenedBySession = false
+            return (p, opened)
         }
         pendingToWake?.semaphore.signal()
         IOHIDDeviceRegisterInputReportCallback(device, buffer, 0, nil, nil)
+        if wasOpened {
+            IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
     }
 
     func rediscoverUnmappedSlots() {
