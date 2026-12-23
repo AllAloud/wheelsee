@@ -51,11 +51,13 @@ cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$RESOURCES_DIR/THIRD_PARTY_NOTICES.md"
 printf 'APPL????' > "$CONTENTS/PkgInfo"
 /usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString $RELEASE_VERSION" "$CONTENTS/Info.plist"
 /usr/libexec/PlistBuddy -c "Set CFBundleVersion $BUILD_NUMBER" "$CONTENTS/Info.plist"
-if [[ -f "$ROOT_DIR/assets/WheelSee.icns" ]]; then
-    cp "$ROOT_DIR/assets/WheelSee.icns" "$RESOURCES_DIR/WheelSee.icns"
-    /usr/libexec/PlistBuddy -c "Delete CFBundleIconFile" "$CONTENTS/Info.plist" 2>/dev/null || true
-    /usr/libexec/PlistBuddy -c "Add CFBundleIconFile string WheelSee.icns" "$CONTENTS/Info.plist"
-fi
+for artwork in WheelSee.icns WheelSeeMenuBarIdle.png WheelSeeMenuBarActive.png WheelSeeMenuBarAttention.png; do
+    if [[ ! -s "$ROOT_DIR/assets/$artwork" ]]; then
+        echo "ERROR: Missing required icon artwork: $artwork" >&2
+        exit 1
+    fi
+    cp "$ROOT_DIR/assets/$artwork" "$RESOURCES_DIR/$artwork"
+done
 if [[ "$(lipo -archs "$MACOS_DIR/WheelSee")" != "$ARCH" ]]; then
     echo "ERROR: built executable does not match $ARCH runner" >&2
     exit 1

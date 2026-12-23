@@ -14,7 +14,7 @@ A maintainer can manually run the workflow with a preview version from the Actio
 
 The generated bundle's short version is taken from the tag, with the CI
 run number as the bundle build number. For local development, the defaults
-come from Resources/Info.plist. Release packaging requires the app icon.
+come from Resources/Info.plist. Release packaging requires the app icon and all three menu-bar templates.
 Both platform assets include the MIT license and third-party notices.
 
 The initial owner-approved distribution is **ad-hoc signed and not

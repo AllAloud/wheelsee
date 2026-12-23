@@ -90,7 +90,10 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$app"
           test "$(lipo -archs "$app/Contents/MacOS/WheelSee")" = "$EXPECTED_ARCH"
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$WHEELSEE_VERSION"
-          test -s "$app/Contents/Resources/WheelSee.icns"
+          for artwork in WheelSee.icns WheelSeeMenuBarIdle.png WheelSeeMenuBarActive.png WheelSeeMenuBarAttention.png; do
+            test -s "$app/Contents/Resources/$artwork"
+            cmp "assets/$artwork" "$app/Contents/Resources/$artwork"
+          done
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIconFile' "$app/Contents/Info.plist")" = WheelSee.icns
           test -f "$app/Contents/Resources/LICENSE"
           test -f "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"

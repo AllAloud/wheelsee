@@ -30,6 +30,12 @@ Created for people who rely on screen magnification throughout the day, WheelSee
 
 > **Development status:** 0.1.0 is being independently qualified. Earlier attended tests demonstrated native zoom with the Logitech MX Master 4. Current hardening and final release checks are still in progress. No stable release is published yet.
 
+### Menu-bar states
+
+<img src="assets/menu-bar-states.png" width="360" height="144" alt="Outlined eye: disabled. Filled eye: active. Eye with exclamation mark: attention. Each shown in light and dark menu bars.">
+
+The icon changes shape to indicate whether zoom is active or paused, or if setup needs attention. Color is not required to distinguish the states.
+
 ## Compatibility
 
 WheelSee currently focuses on one physical mouse: **Logitech MX Master 4**. Other horizontal-wheel devices are candidates for future testing, not supported models by assumption.

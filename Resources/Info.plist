@@ -14,6 +14,8 @@
     <string>WheelSee</string>
     <key>CFBundleDisplayName</key>
     <string>WheelSee</string>
+    <key>CFBundleIconFile</key>
+    <string>WheelSee.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

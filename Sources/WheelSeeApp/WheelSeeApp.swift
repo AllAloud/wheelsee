@@ -4,6 +4,7 @@ import WheelSeeCore
 import WheelSeeMacOS
 
 @main
+@MainActor
 struct WheelSeeApp: App {
     @StateObject private var controller = WheelSeeController(autoStart: true)
 
@@ -17,7 +18,7 @@ struct WheelSeeApp: App {
             Label {
                 Text("WheelSee")
             } icon: {
-                Image(systemName: menuBarSymbolName)
+                MenuBarArtwork.image(for: controller.operationalState)
             }
             .accessibilityLabel("WheelSee: \(controller.operationalState.statusTitle)")
         }
@@ -48,14 +49,41 @@ struct WheelSeeApp: App {
         .windowResizability(.contentSize)
     }
 
-    private var menuBarSymbolName: String {
-        switch controller.operationalState {
+}
+
+/// Template artwork from the original WheelSee mark. A raw SwiftPM executable
+/// without its app resources retains a usable system-symbol fallback.
+@MainActor
+private enum MenuBarArtwork {
+    private static let active = load("WheelSeeMenuBarActive")
+    private static let idle = load("WheelSeeMenuBarIdle")
+    private static let attention = load("WheelSeeMenuBarAttention")
+
+    static func image(for state: OperationalState) -> Image {
+        let artwork: NSImage?
+        let fallback: String
+        switch state {
         case .active:
-            return "plus.magnifyingglass"
-        case .permissionRequired, .error, .routeUnqualified:
-            return "exclamationmark.magnifyingglass"
-        default:
-            return "magnifyingglass"
+            artwork = active
+            fallback = "plus.magnifyingglass"
+        case .disabled:
+            artwork = idle
+            fallback = "magnifyingglass"
+        case .permissionRequired, .error, .routeUnqualified, .awaitingCalibration, .deviceUnavailable:
+            artwork = attention
+            fallback = "exclamationmark.magnifyingglass"
         }
+        if let artwork {
+            return Image(nsImage: artwork).renderingMode(.template)
+        }
+        return Image(systemName: fallback)
+    }
+
+    private static func load(_ name: String) -> NSImage? {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "png"),
+              let image = NSImage(contentsOf: url) else { return nil }
+        image.size = NSSize(width: 18, height: 18)
+        image.isTemplate = true
+        return image
     }
 }
