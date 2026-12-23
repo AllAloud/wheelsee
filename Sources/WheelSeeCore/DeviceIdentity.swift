@@ -110,10 +110,31 @@ public enum AttributionMode: String, Codable, Sendable, Equatable {
     /// Driver-synthesized horizontal scroll (senderID == 0) correlated 1:1 with
     /// fresh, exclusive nonexclusive raw HID horizontal ticks from the selected device.
     case boundedHIDCorrelation
-    /// Driver-synthesized horizontal scroll (senderID == 0, momentumPhase == 0) correlated
-    /// within a bounded window with nonexclusive raw input report activity on the selected
-    /// device's sibling vendor HID interface (e.g., Logi Options+ diverting thumbwheel).
+    /// Experimental opt-in route: driver-synthesized continuous horizontal scroll
+    /// (senderID == 0, momentumPhase == 0) correlated within a bounded window with
+    /// nonexclusive raw input report activity on the selected device's sibling vendor
+    /// HID interface (e.g., Logi Options+ diverting thumbwheel).
+    ///
+    /// Limitation: passive vendor report presence cannot independently prove that a
+    /// report was a thumbwheel event (versus battery/button/other-device traffic on a
+    /// shared receiver) or exclude unrelated `senderID == 0` synthetic scroll sources.
+    /// Disabled by default (fails open) unless explicitly opted in by the user.
     case boundedVendorReportCorrelation
+
+    public var isExperimental: Bool {
+        self == .boundedVendorReportCorrelation
+    }
+
+    public var displayName: String {
+        switch self {
+        case .directSenderID:
+            return "Direct Hardware Sender ID"
+        case .boundedHIDCorrelation:
+            return "Bounded Raw HID Correlation"
+        case .boundedVendorReportCorrelation:
+            return "Experimental Vendor Report Correlation"
+        }
+    }
 }
 
 /// Immutable record of an explicitly selected and calibrated physical mouse.
@@ -132,6 +153,11 @@ public struct SelectedDeviceCalibration: Codable, Sendable, Equatable {
     /// Whether the user confirmed actual native full-screen magnification worked on this setup.
     public let nativeZoomVerified: Bool
     public let calibratedAtUptimeNs: UInt64
+    /// Native zoom post destination verified during attended calibration.
+    public let postDestination: ZoomPostDestination
+    /// macOS operating system version string active when visual zoom was confirmed.
+    /// If non-nil and the OS version changes later, automatic rebind refuses stale confirmation.
+    public let osVersionString: String?
 
     public init(
         registryEntryID: UInt64,
@@ -145,7 +171,9 @@ public struct SelectedDeviceCalibration: Codable, Sendable, Equatable {
         attributionMode: AttributionMode,
         hidToEventSign: Int = 1,
         nativeZoomVerified: Bool,
-        calibratedAtUptimeNs: UInt64
+        calibratedAtUptimeNs: UInt64,
+        postDestination: ZoomPostDestination = .session,
+        osVersionString: String? = nil
     ) {
         self.registryEntryID = registryEntryID
         var allSenders = senderRegistryIDs
@@ -164,6 +192,51 @@ public struct SelectedDeviceCalibration: Codable, Sendable, Equatable {
         self.hidToEventSign = hidToEventSign >= 0 ? 1 : -1
         self.nativeZoomVerified = nativeZoomVerified
         self.calibratedAtUptimeNs = calibratedAtUptimeNs
+        self.postDestination = postDestination
+        self.osVersionString = osVersionString
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case registryEntryID
+        case senderRegistryIDs
+        case localSelectionKey
+        case vendorID
+        case productID
+        case locationID
+        case displayName
+        case transport
+        case attributionMode
+        case hidToEventSign
+        case nativeZoomVerified
+        case calibratedAtUptimeNs
+        case postDestination
+        case osVersionString
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let regID = try c.decode(UInt64.self, forKey: .registryEntryID)
+        let decodedSenders = try c.decodeIfPresent(Set<UInt64>.self, forKey: .senderRegistryIDs) ?? []
+        var allSenders = decodedSenders
+        if regID != 0 {
+            allSenders.insert(regID)
+        }
+        allSenders.remove(0)
+        self.registryEntryID = regID
+        self.senderRegistryIDs = allSenders
+        self.localSelectionKey = try c.decode(String.self, forKey: .localSelectionKey)
+        self.vendorID = try c.decode(Int.self, forKey: .vendorID)
+        self.productID = try c.decode(Int.self, forKey: .productID)
+        self.locationID = try c.decode(UInt32.self, forKey: .locationID)
+        self.displayName = try c.decode(String.self, forKey: .displayName)
+        self.transport = try c.decode(DeviceTransport.self, forKey: .transport)
+        self.attributionMode = try c.decode(AttributionMode.self, forKey: .attributionMode)
+        let rawSign = try c.decodeIfPresent(Int.self, forKey: .hidToEventSign) ?? 1
+        self.hidToEventSign = rawSign >= 0 ? 1 : -1
+        self.nativeZoomVerified = try c.decode(Bool.self, forKey: .nativeZoomVerified)
+        self.calibratedAtUptimeNs = try c.decode(UInt64.self, forKey: .calibratedAtUptimeNs)
+        self.postDestination = try c.decodeIfPresent(ZoomPostDestination.self, forKey: .postDestination) ?? .session
+        self.osVersionString = try c.decodeIfPresent(String.self, forKey: .osVersionString)
     }
 
     public func matchesSenderID(_ senderID: UInt64) -> Bool {

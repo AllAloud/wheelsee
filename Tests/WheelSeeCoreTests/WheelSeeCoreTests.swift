@@ -459,7 +459,7 @@ final class WheelSeeCoreTests: XCTestCase {
         XCTAssertEqual(engine.classify(otherSenderEvent), .passThrough(.unselectedOrUnknownSender))
     }
 
-    func testLogiOptionsPlusBoundedVendorReportCorrelationAndTrackpadIsolation() {
+    func testLogiOptionsPlusBoundedVendorReportCorrelationIsExperimentalAndFailsOpenByDefault() {
         // Real Logi Options+ behavior observed on MX Master 4 over Logi Bolt:
         // Options+ diverts thumbwheel to sibling vendor HID interface (usagePage 0xFF00)
         // and posts synthetic continuous horizontal scrolls with senderID == 0 and phase 1/2/4.
@@ -475,12 +475,47 @@ final class WheelSeeCoreTests: XCTestCase {
             supportsHorizontalWheel: true
         )
 
-        var acc = CalibrationAccumulator(targetDevice: boltDevice)
         let vendorSample = RawHIDWheelSample(
             timestampNs: 100_000_000,
             registryEntryID: boltDevice.registryEntryID,
             axis: .vendorReport,
             rawDelta: 1
+        )
+
+        // 1. DEFAULT (experimental OFF): MUST fail open during calibration and never accept vendorReport!
+        var defaultAcc = CalibrationAccumulator(targetDevice: boltDevice)
+        defaultAcc.observe(
+            scroll: ScrollEventSnapshot(
+                timestampNs: 109_000_000,
+                senderID: 0,
+                sourceProcessID: 43504,
+                isContinuous: true,
+                scrollPhase: 1,
+                momentumPhase: 0,
+                pointAxis2: -4
+            ),
+            recentHIDSamples: [vendorSample]
+        )
+        defaultAcc.observe(
+            scroll: ScrollEventSnapshot(
+                timestampNs: 125_000_000,
+                senderID: 0,
+                sourceProcessID: 43504,
+                isContinuous: true,
+                scrollPhase: 2,
+                momentumPhase: 0,
+                pointAxis2: -5
+            ),
+            recentHIDSamples: [vendorSample]
+        )
+        XCTAssertEqual(defaultAcc.vendorReportMatches, 0)
+        XCTAssertEqual(defaultAcc.ambiguousEvents, 2)
+        XCTAssertNil(defaultAcc.buildProposedCalibration(nativeZoomVerified: true, nowUptimeNs: 140_000_000))
+
+        // 2. EXPLICIT EXPERIMENTAL OPT-IN: allows calibration when unambiguous.
+        var acc = CalibrationAccumulator(
+            targetDevice: boltDevice,
+            allowExperimentalVendorCorrelation: true
         )
         acc.observe(
             scroll: ScrollEventSnapshot(
@@ -520,19 +555,46 @@ final class WheelSeeCoreTests: XCTestCase {
         )
 
         guard let cal = acc.buildProposedCalibration(nativeZoomVerified: true, nowUptimeNs: 140_000_000) else {
-            return XCTFail("Expected boundedVendorReportCorrelation calibration for Options+ Bolt")
+            return XCTFail("Expected experimental boundedVendorReportCorrelation calibration for Options+ Bolt")
         }
         XCTAssertEqual(cal.attributionMode, .boundedVendorReportCorrelation)
+        XCTAssertTrue(cal.attributionMode.isExperimental)
 
+        // Even if a saved experimental calibration exists, engine with experimental OFF MUST fail open!
+        var defaultEngine = ZoomClassifierEngine(
+            preferences: WheelSeePreferences(isEnabled: true, allowExperimentalVendorCorrelation: false),
+            permissions: PermissionSnapshot(accessibilityGranted: true, inputMonitoringGranted: true, inputMonitoringRequired: true)
+        )
+        defaultEngine.registerDevice(boltDevice)
+        defaultEngine.applyCalibration(cal)
+        defaultEngine.recordRawHIDSample(RawHIDWheelSample(
+            timestampNs: 200_000_000,
+            registryEntryID: boltDevice.registryEntryID,
+            axis: .vendorReport,
+            rawDelta: 1
+        ))
+        XCTAssertEqual(
+            defaultEngine.classify(ScrollEventSnapshot(
+                timestampNs: 210_000_000,
+                senderID: 0,
+                isContinuous: true,
+                scrollPhase: 0,
+                momentumPhase: 0,
+                pointAxis2: -4
+            )),
+            .passThrough(.experimentalRouteDisabled)
+        )
+
+        // With explicit experimental opt-in enabled:
         var engine = ZoomClassifierEngine(
-            preferences: WheelSeePreferences(isEnabled: true),
+            preferences: WheelSeePreferences(isEnabled: true, allowExperimentalVendorCorrelation: true),
             permissions: PermissionSnapshot(accessibilityGranted: true, inputMonitoringGranted: true, inputMonitoringRequired: true)
         )
         engine.registerDevice(boltDevice)
         engine.applyCalibration(cal)
         XCTAssertEqual(engine.operationalState, .active)
 
-        // Fresh vendor report (< 100 ms) + synthetic Options+ phase 1/2/4 -> emits smooth zoom!
+        // Fresh vendor report (< 150 ms) + synthetic Options+ phase 1/2/4 -> emits smooth zoom!
         engine.recordRawHIDSample(RawHIDWheelSample(
             timestampNs: 200_000_000,
             registryEntryID: boltDevice.registryEntryID,
@@ -562,7 +624,7 @@ final class WheelSeeCoreTests: XCTestCase {
             .emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: -9, fixedPtDelta: -9.0))
         )
 
-        // Trackpad horizontal swipe (senderID != 0) MUST ALWAYS pass through even within 100 ms!
+        // Trackpad horizontal swipe (senderID != 0) MUST ALWAYS pass through even within 150 ms!
         XCTAssertEqual(
             engine.classify(ScrollEventSnapshot(
                 timestampNs: 230_000_000,
@@ -600,6 +662,238 @@ final class WheelSeeCoreTests: XCTestCase {
             )),
             .passThrough(.hidCorrelationNoMatch)
         )
+    }
+
+    func testAdversarialOptionsPlusUnrelatedVendorOtherSyntheticConcurrentAndDuplicateReceivers() {
+        let boltA = DeviceFingerprint(
+            registryEntryID: 0x10003C294,
+            senderRegistryIDs: [0x10003C294, 0x10003C2B0],
+            vendorID: 0x046D,
+            productID: 0xC548,
+            locationID: 0x02100000,
+            productName: "USB Receiver",
+            manufacturer: "Logitech",
+            transportRaw: "USB",
+            supportsHorizontalWheel: true
+        )
+        let boltB = DeviceFingerprint(
+            registryEntryID: 0x10003D100,
+            senderRegistryIDs: [0x10003D100, 0x10003D120],
+            vendorID: 0x046D,
+            productID: 0xC548,
+            locationID: 0x03100000,
+            productName: "USB Receiver",
+            manufacturer: "Logitech",
+            transportRaw: "USB",
+            supportsHorizontalWheel: true
+        )
+
+        // 1. Calibration MUST refuse experimental vendor correlation when duplicate receivers exist.
+        var dupAcc = CalibrationAccumulator(
+            targetDevice: boltA,
+            allowExperimentalVendorCorrelation: true,
+            hasDuplicateVendorProductDevices: true
+        )
+        let vendorSample = RawHIDWheelSample(
+            timestampNs: 100_000_000,
+            registryEntryID: boltA.registryEntryID,
+            axis: .vendorReport,
+            rawDelta: 1
+        )
+        dupAcc.observe(
+            scroll: ScrollEventSnapshot(timestampNs: 105_000_000, senderID: 0, isContinuous: true, scrollPhase: 1, pointAxis2: 5),
+            recentHIDSamples: [vendorSample]
+        )
+        dupAcc.observe(
+            scroll: ScrollEventSnapshot(timestampNs: 115_000_000, senderID: 0, isContinuous: true, scrollPhase: 2, pointAxis2: 5),
+            recentHIDSamples: [vendorSample]
+        )
+        XCTAssertNil(dupAcc.buildProposedCalibration(nativeZoomVerified: true, nowUptimeNs: 120_000_000))
+
+        // Setup active experimental engine on boltA.
+        var engine = ZoomClassifierEngine(
+            preferences: WheelSeePreferences(isEnabled: true, allowExperimentalVendorCorrelation: true),
+            permissions: PermissionSnapshot(accessibilityGranted: true, inputMonitoringGranted: true, inputMonitoringRequired: true)
+        )
+        engine.registerDevice(boltA)
+        engine.registerDevice(otherMouse)
+        let expCal = SelectedDeviceCalibration(
+            registryEntryID: boltA.registryEntryID,
+            senderRegistryIDs: boltA.senderRegistryIDs,
+            localSelectionKey: boltA.localSelectionKey,
+            vendorID: boltA.vendorID,
+            productID: boltA.productID,
+            locationID: boltA.locationID,
+            displayName: boltA.displayName,
+            transport: boltA.transport,
+            attributionMode: .boundedVendorReportCorrelation,
+            nativeZoomVerified: true,
+            calibratedAtUptimeNs: 1
+        )
+        engine.applyCalibration(expCal)
+
+        // 2. Unrelated discrete sender-0 synthetic scroll source (e.g., line-mode automation tool)
+        //    arriving right after a vendor report MUST fail open.
+        engine.recordRawHIDSample(RawHIDWheelSample(
+            timestampNs: 500_000_000,
+            registryEntryID: boltA.registryEntryID,
+            axis: .vendorReport,
+            rawDelta: 1
+        ))
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(
+                timestampNs: 505_000_000,
+                senderID: 0,
+                sourceProcessID: 99999,
+                isContinuous: false,
+                lineAxis2: 3
+            )),
+            .passThrough(.hidCorrelationNonContinuousSynthetic)
+        )
+
+        // 3. Unrelated vendor activity coinciding with same-device raw HID vertical wheel activity
+        //    MUST fail open even for a continuous sender-0 horizontal scroll.
+        engine.recordRawHIDSample(RawHIDWheelSample(
+            timestampNs: 600_000_000,
+            registryEntryID: boltA.registryEntryID,
+            axis: .vertical,
+            rawDelta: 1
+        ))
+        engine.recordRawHIDSample(RawHIDWheelSample(
+            timestampNs: 602_000_000,
+            registryEntryID: boltA.registryEntryID,
+            axis: .vendorReport,
+            rawDelta: 1
+        ))
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(
+                timestampNs: 605_000_000,
+                senderID: 0,
+                isContinuous: true,
+                scrollPhase: 2,
+                pointAxis2: 6
+            )),
+            .passThrough(.hidCorrelationConcurrentVerticalActivity)
+        )
+
+        // 4. Concurrent activity from another mouse within the vendor window MUST fail open.
+        engine.recordRawHIDSample(RawHIDWheelSample(
+            timestampNs: 900_000_000,
+            registryEntryID: otherMouse.registryEntryID,
+            axis: .horizontal,
+            rawDelta: 1
+        ))
+        engine.recordRawHIDSample(RawHIDWheelSample(
+            timestampNs: 905_000_000,
+            registryEntryID: boltA.registryEntryID,
+            axis: .vendorReport,
+            rawDelta: 1
+        ))
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(
+                timestampNs: 910_000_000,
+                senderID: 0,
+                isContinuous: true,
+                scrollPhase: 2,
+                pointAxis2: 6
+            )),
+            .passThrough(.hidCorrelationAmbiguousConcurrentDevice)
+        )
+
+        // 5. Plugging in a second identical Bolt receiver (duplicate VID/PID) MUST immediately
+        //    make experimental vendor correlation fail open.
+        engine.registerDevice(boltB)
+        engine.recordRawHIDSample(RawHIDWheelSample(
+            timestampNs: 1_500_000_000,
+            registryEntryID: boltA.registryEntryID,
+            axis: .vendorReport,
+            rawDelta: 1
+        ))
+        XCTAssertEqual(
+            engine.classify(ScrollEventSnapshot(
+                timestampNs: 1_505_000_000,
+                senderID: 0,
+                isContinuous: true,
+                scrollPhase: 2,
+                pointAxis2: 6
+            )),
+            .passThrough(.duplicateReceiverAmbiguous)
+        )
+
+        // 6. Auto-rebind MUST refuse experimental vendor correlation when duplicate receivers exist.
+        engine.invalidate(reason: .systemWake)
+        XCTAssertFalse(engine.tryAutoRebind(nowUptimeNs: 1_600_000_000))
+        XCTAssertFalse(engine.operationalState.isActive)
+
+        // 7. Turning OFF allowExperimentalVendorCorrelation clears experimental calibration and fails open.
+        engine.unregisterDevice(registryEntryID: boltB.registryEntryID)
+        XCTAssertTrue(engine.tryAutoRebind(nowUptimeNs: 1_700_000_000))
+        XCTAssertTrue(engine.operationalState.isActive)
+        var prefs = engine.preferences
+        prefs.allowExperimentalVendorCorrelation = false
+        engine.updatePreferences(prefs)
+        XCTAssertNil(engine.calibration)
+        XCTAssertNil(engine.preferences.autoRebindCalibration)
+        XCTAssertEqual(engine.operationalState, .disabled)
+    }
+
+    func testSleepWakeWithoutDeviceListChangeAndNativeRouteOrOSChangeInvalidation() {
+        let bolt = DeviceFingerprint(
+            registryEntryID: 0x10002AB48,
+            senderRegistryIDs: [0x10002AB48, 0x10002AB5A],
+            vendorID: 0x046D,
+            productID: 0xC548,
+            locationID: 0x01100000,
+            productName: "USB Receiver",
+            manufacturer: "Logitech",
+            transportRaw: "USB",
+            supportsHorizontalWheel: true
+        )
+        var engine = ZoomClassifierEngine(
+            preferences: WheelSeePreferences(isEnabled: true, postDestination: .session),
+            permissions: PermissionSnapshot(accessibilityGranted: true, inputMonitoringGranted: false)
+        )
+        engine.registerDevice(bolt)
+        engine.applyCalibration(SelectedDeviceCalibration(
+            registryEntryID: bolt.registryEntryID,
+            senderRegistryIDs: bolt.senderRegistryIDs,
+            localSelectionKey: bolt.localSelectionKey,
+            vendorID: bolt.vendorID,
+            productID: bolt.productID,
+            locationID: bolt.locationID,
+            displayName: bolt.displayName,
+            transport: bolt.transport,
+            attributionMode: .directSenderID,
+            nativeZoomVerified: true,
+            calibratedAtUptimeNs: 1,
+            postDestination: .session,
+            osVersionString: "Version 27.2.1 (Build 26B131)"
+        ))
+        XCTAssertEqual(engine.operationalState, .active)
+
+        // Sleep clears calibration and fails open immediately.
+        engine.invalidate(reason: .systemSleep)
+        XCTAssertNil(engine.calibration)
+        XCTAssertFalse(engine.operationalState.isActive)
+
+        // Wake without any device-list change can safely rebind when OS and route match.
+        engine.invalidate(reason: .systemWake)
+        XCTAssertTrue(engine.tryAutoRebind(nowUptimeNs: 100, currentOSVersion: "Version 27.2.1 (Build 26B131)"))
+        XCTAssertEqual(engine.operationalState, .active)
+
+        // OS version change MUST refuse automatic rebind (requires fresh attended visual verification).
+        engine.invalidate(reason: .systemWake)
+        XCTAssertFalse(engine.tryAutoRebind(nowUptimeNs: 200, currentOSVersion: "Version 27.3.0 (Build 26C100)"))
+        XCTAssertFalse(engine.operationalState.isActive)
+
+        // Changing postDestination invalidates BOTH calibration and autoRebindCalibration.
+        XCTAssertTrue(engine.tryAutoRebind(nowUptimeNs: 250, currentOSVersion: "Version 27.2.1 (Build 26B131)"))
+        var changedRoute = engine.preferences
+        changedRoute.postDestination = .hid
+        engine.updatePreferences(changedRoute)
+        XCTAssertNil(engine.calibration)
+        XCTAssertNil(engine.preferences.autoRebindCalibration)
+        XCTAssertEqual(engine.operationalState, .disabled)
     }
 
     func testSafeAutoRebindAfterUSBReconnectAndRejectsAmbiguousDuplicateMouse() {

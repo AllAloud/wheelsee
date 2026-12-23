@@ -159,11 +159,20 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
                 return
             }
 
-            self.lock.withLock {
-                if self.sessionToken == myToken {
-                    self.manager = mgr
-                    self.runLoop = rl
+            let shouldProceed: Bool = self.lock.withLock {
+                guard self.sessionToken == myToken, self.running else {
+                    return false
                 }
+                self.manager = mgr
+                self.runLoop = rl
+                return true
+            }
+            guard shouldProceed else {
+                IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
+                IOHIDManagerUnscheduleFromRunLoop(mgr, rl, CFRunLoopMode.defaultMode.rawValue)
+                startSucceeded.set(false)
+                ready.signal()
+                return
             }
 
             // Snapshot already-connected devices immediately.
@@ -197,18 +206,28 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
             self.thread = worker
         }
         worker.start()
-        _ = ready.wait(timeout: .now() + 2.0)
+        if ready.wait(timeout: .now() + 2.0) == .timedOut {
+            stop()
+            return false
+        }
         return startSucceeded.get()
     }
 
     public func stop() {
-        let (rl, stopped): (CFRunLoop?, DispatchSemaphore?) = lock.withLock {
+        let (rl, stopped, worker): (CFRunLoop?, DispatchSemaphore?, Thread?) = lock.withLock {
+            sessionToken &+= 1
             running = false
-            return (runLoop, stoppedSemaphore)
+            let currentRL = runLoop
+            let currentStopped = stoppedSemaphore
+            let currentWorker = thread
+            runLoop = nil
+            return (currentRL, currentStopped, currentWorker)
         }
         if let rl {
             CFRunLoopStop(rl)
-            _ = stopped?.wait(timeout: .now() + 1.0)
+        }
+        if let stopped, Thread.current !== worker {
+            _ = stopped.wait(timeout: .now() + 1.0)
         }
     }
 
@@ -389,15 +408,41 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
         }
     }
 
+    /// Resolves a vendor-interface input report strictly to a unique non-trackpad device.
+    /// Fails open (returns `nil`) when duplicate receivers exist without an unambiguous
+    /// non-zero `locationID` match, or when `vendorID`/`productID` are missing.
+    internal static func resolveUniqueVendorReportTarget(
+        devices: [DeviceFingerprint],
+        vendorID: Int,
+        productID: Int,
+        locationID: UInt32
+    ) -> UInt64? {
+        guard vendorID != 0, productID != 0 else { return nil }
+        let candidates = devices.filter { dev in
+            !dev.isBuiltInOrTrackpad && dev.vendorID == vendorID && dev.productID == productID
+        }
+        guard !candidates.isEmpty else { return nil }
+        if candidates.count == 1 {
+            // If a non-zero locationID is present on both sides, require them to agree.
+            if locationID != 0 && candidates[0].locationID != 0 && candidates[0].locationID != locationID {
+                return nil
+            }
+            return candidates[0].registryEntryID
+        }
+        // Multiple receivers/devices share this VID/PID: require a unique non-zero locationID.
+        guard locationID != 0 else { return nil }
+        let exact = candidates.filter { $0.locationID == locationID }
+        return exact.count == 1 ? exact[0].registryEntryID : nil
+    }
+
     fileprivate func handleVendorInputReport(vendorID: Int, productID: Int, locationID: UInt32) {
         let matchedRegID: UInt64? = lock.withLock {
-            let candidates = devicesByRegistryID.values.filter { dev in
-                !dev.isBuiltInOrTrackpad && dev.vendorID == vendorID && dev.productID == productID
-            }
-            if let exact = candidates.first(where: { $0.locationID == locationID }) {
-                return exact.registryEntryID
-            }
-            return candidates.count == 1 ? candidates[0].registryEntryID : nil
+            Self.resolveUniqueVendorReportTarget(
+                devices: Array(devicesByRegistryID.values),
+                vendorID: vendorID,
+                productID: productID,
+                locationID: locationID
+            )
         }
         guard let matchedRegID, matchedRegID != 0 else { return }
 

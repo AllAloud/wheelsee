@@ -148,7 +148,7 @@ struct MenuBarContentView: View {
 
             if let cal = controller.activeCalibration {
                 HStack {
-                    Text("Calibrated: \(cal.displayName) (\(cal.attributionMode.rawValue), \(controller.preferences.postDestination.displayName))")
+                    Text("Calibrated: \(cal.displayName) (\(cal.attributionMode.displayName), \(controller.preferences.postDestination.displayName))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -158,6 +158,12 @@ struct MenuBarContentView: View {
                     .font(.caption2)
                     .accessibilityLabel("Clear calibration")
                     .accessibilityHint("Clears the current mouse calibration and returns WheelSee to pass-through mode.")
+                }
+                if cal.attributionMode.isExperimental {
+                    Text("Experimental vendor-report correlation active: cannot guarantee isolation from unrelated vendor traffic or other synthetic horizontal scroll sources.")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
                 Text("Not calibrated for this session. All scrolling passes through unchanged.")
@@ -256,6 +262,21 @@ struct MenuBarContentView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 
+                Toggle(
+                    "Experimental Logi Options+ Correlation",
+                    isOn: Binding(
+                        get: { controller.preferences.allowExperimentalVendorCorrelation },
+                        set: { controller.setAllowExperimentalVendorCorrelation($0) }
+                    )
+                )
+                .font(.caption2)
+                .accessibilityHint("Opt-in experimental route for Logi Options+ when hardware sender IDs are stripped. Off by default.")
+
+                Text("Off by default (fail open). When Logi Options+ strips hardware sender IDs, passive vendor reports cannot positively exclude unrelated vendor traffic or other synthetic horizontal scroll sources.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
                 HStack(spacing: 6) {
                     Button("Open Zoom Settings") {
                         PermissionService.openAccessibilityZoomSettings()
@@ -267,17 +288,20 @@ struct MenuBarContentView: View {
                 .font(.caption2)
 
                 Text(String(
-                    format: "Seen: %llu | Zoomed: %llu | Passed: %llu | p95: %.3f ms",
+                    format: "Seen: %llu | Zoomed: %llu | Passed: %llu\nCallback p50/p95/p99: %.3f/%.3f/%.3f ms (n=%llu)",
                     controller.counters.totalSeen,
                     controller.counters.emittedZoom,
                     controller.counters.passedThrough,
-                    controller.latencySummary.p95Ms
+                    controller.latencySummary.p50Ms,
+                    controller.latencySummary.p95Ms,
+                    controller.latencySummary.p99Ms,
+                    controller.latencySummary.totalRecorded
                 ))
                 .font(.caption2)
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
                 .accessibilityLabel(
-                    "Session statistics: \(controller.counters.totalSeen) events seen, \(controller.counters.emittedZoom) zoomed, \(controller.counters.passedThrough) passed through."
+                    "Session statistics: \(controller.counters.totalSeen) events seen, \(controller.counters.emittedZoom) zoomed, \(controller.counters.passedThrough) passed through, p95 latency \(String(format: "%.3f", controller.latencySummary.p95Ms)) milliseconds."
                 )
             }
             .padding(.top, 4)

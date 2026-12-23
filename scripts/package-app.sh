@@ -44,16 +44,45 @@ if otool -L "$MACOS_DIR/WheelSee" | tail -n +2 | grep -Ev '^\s*(/System/Library/
 fi
 
 echo "== Code signing (identity: $SIGN_IDENTITY) =="
+SIGNING_TIER="AD-HOC (LOCAL DEV/TESTING ONLY — NOT DISTRIBUTABLE)"
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
     codesign --force --sign - --entitlements "$ROOT_DIR/Resources/WheelSee.entitlements" "$APP_BUNDLE"
     echo "NOTE: Built with ad-hoc signature for local development/testing only (NOT a notarized release)."
 else
     codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" --entitlements "$ROOT_DIR/Resources/WheelSee.entitlements" "$APP_BUNDLE"
+    if [[ "$SIGN_IDENTITY" == *"Developer ID Application"* ]]; then
+        SIGNING_TIER="DEVELOPER ID SIGNED (UNNOTARIZED)"
+    else
+        SIGNING_TIER="DEVELOPMENT SIGNED (LOCAL ONLY — NOT DISTRIBUTABLE)"
+    fi
 fi
 
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
-echo "== SHA-256 checksums =="
-shasum -a 256 "$MACOS_DIR/WheelSee" "$CONTENTS/Info.plist"
+DIST_ZIP="$BUILD_DIR/WheelSee-0.1.0-$(uname -m).zip"
+rm -f "$DIST_ZIP"
+ditto -c -k --keepParent "$APP_BUNDLE" "$DIST_ZIP"
 
-echo "Packaging complete: $APP_BUNDLE"
+if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+    if [[ "$SIGN_IDENTITY" != *"Developer ID Application"* ]]; then
+        echo "ERROR: NOTARY_PROFILE requires a 'Developer ID Application' CODESIGN_IDENTITY." >&2
+        exit 1
+    fi
+    echo "== Submitting to Apple Notary Service (profile: $NOTARY_PROFILE) =="
+    xcrun notarytool submit "$DIST_ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+    echo "== Stapling notarization ticket =="
+    xcrun stapler staple "$APP_BUNDLE"
+    xcrun stapler validate "$APP_BUNDLE"
+    spctl --assess --type execute --verbose=4 "$APP_BUNDLE"
+    rm -f "$DIST_ZIP"
+    ditto -c -k --keepParent "$APP_BUNDLE" "$DIST_ZIP"
+    SIGNING_TIER="DEVELOPER ID SIGNED, NOTARIZED, AND STAPLED (DISTRIBUTABLE)"
+fi
+
+echo "== Signing & notarization disposition =="
+echo "Tier: $SIGNING_TIER"
+
+echo "== SHA-256 checksums =="
+shasum -a 256 "$MACOS_DIR/WheelSee" "$CONTENTS/Info.plist" "$DIST_ZIP"
+
+echo "Packaging complete: $APP_BUNDLE ($DIST_ZIP)"

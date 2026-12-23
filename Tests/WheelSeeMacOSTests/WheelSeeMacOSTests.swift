@@ -103,4 +103,131 @@ final class WheelSeeMacOSTests: XCTestCase {
         XCTAssertEqual(event.getIntegerValueField(.scrollWheelEventDeltaAxis2), 0)
         XCTAssertEqual(event.flags.rawValue, 0)
     }
+
+    func testVendorReportTargetResolutionRejectsDuplicateAmbiguousReceivers() {
+        let boltA = DeviceFingerprint(
+            registryEntryID: 0x1001,
+            vendorID: 0x046D,
+            productID: 0xC548,
+            locationID: 0x01100000,
+            productName: "USB Receiver",
+            manufacturer: "Logitech",
+            transportRaw: "USB",
+            supportsHorizontalWheel: true
+        )
+        let boltB = DeviceFingerprint(
+            registryEntryID: 0x1002,
+            vendorID: 0x046D,
+            productID: 0xC548,
+            locationID: 0x02200000,
+            productName: "USB Receiver",
+            manufacturer: "Logitech",
+            transportRaw: "USB",
+            supportsHorizontalWheel: true
+        )
+        let boltNoLocA = DeviceFingerprint(
+            registryEntryID: 0x2001,
+            vendorID: 0x046D,
+            productID: 0xC548,
+            locationID: 0,
+            productName: "USB Receiver",
+            manufacturer: "Logitech",
+            transportRaw: "USB",
+            supportsHorizontalWheel: true
+        )
+        let boltNoLocB = DeviceFingerprint(
+            registryEntryID: 0x2002,
+            vendorID: 0x046D,
+            productID: 0xC548,
+            locationID: 0,
+            productName: "USB Receiver",
+            manufacturer: "Logitech",
+            transportRaw: "USB",
+            supportsHorizontalWheel: true
+        )
+
+        // Single receiver with matching location resolves cleanly.
+        XCTAssertEqual(
+            HIDDeviceMonitor.resolveUniqueVendorReportTarget(
+                devices: [boltA],
+                vendorID: 0x046D,
+                productID: 0xC548,
+                locationID: 0x01100000
+            ),
+            0x1001
+        )
+        // Single receiver with mismatched non-zero location fails open.
+        XCTAssertNil(
+            HIDDeviceMonitor.resolveUniqueVendorReportTarget(
+                devices: [boltA],
+                vendorID: 0x046D,
+                productID: 0xC548,
+                locationID: 0x99999999
+            )
+        )
+        // Duplicate receivers with locationID == 0 fail open (never pick first arbitrarily).
+        XCTAssertNil(
+            HIDDeviceMonitor.resolveUniqueVendorReportTarget(
+                devices: [boltA, boltB],
+                vendorID: 0x046D,
+                productID: 0xC548,
+                locationID: 0
+            )
+        )
+        XCTAssertNil(
+            HIDDeviceMonitor.resolveUniqueVendorReportTarget(
+                devices: [boltNoLocA, boltNoLocB],
+                vendorID: 0x046D,
+                productID: 0xC548,
+                locationID: 0
+            )
+        )
+        // Duplicate receivers with distinct non-zero locationID resolve only the unique match.
+        XCTAssertEqual(
+            HIDDeviceMonitor.resolveUniqueVendorReportTarget(
+                devices: [boltA, boltB],
+                vendorID: 0x046D,
+                productID: 0xC548,
+                locationID: 0x02200000
+            ),
+            0x1002
+        )
+    }
+
+    func testScrollEventTapStopRacingWithStartAndStartTimeoutNeverLeaksTap() {
+        // 1. Start timeout cancels in-flight tap creation cleanly.
+        let timeoutTap = ScrollEventTap(
+            mode: .listenOnly,
+            classifyHandler: { _ in .passThrough(.inactiveState) },
+            tapDisabledHandler: { _ in false },
+            emitFailureHandler: { _ in }
+        )
+        timeoutTap.preCreateDelayForTesting = 0.25
+        let timedOutStarted = timeoutTap.start(timeoutSeconds: 0.05)
+        XCTAssertFalse(timedOutStarted)
+        XCTAssertFalse(timeoutTap.isRunning)
+        // Wait past the simulated delay and verify the cancelled thread never activated the tap.
+        Thread.sleep(forTimeInterval: 0.30)
+        XCTAssertFalse(timeoutTap.isRunning)
+
+        // 2. Concurrent stop() called while start() is in-flight cancels creation cleanly.
+        let raceTap = ScrollEventTap(
+            mode: .listenOnly,
+            classifyHandler: { _ in .passThrough(.inactiveState) },
+            tapDisabledHandler: { _ in false },
+            emitFailureHandler: { _ in }
+        )
+        raceTap.preCreateDelayForTesting = 0.15
+        let exp = expectation(description: "start finishes after concurrent stop")
+        let startResult = LockedBox(true)
+        DispatchQueue.global(qos: .userInitiated).async {
+            startResult.set(raceTap.start(timeoutSeconds: 2.0))
+            exp.fulfill()
+        }
+        Thread.sleep(forTimeInterval: 0.04)
+        raceTap.stop()
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertFalse(startResult.get())
+        XCTAssertFalse(raceTap.isRunning)
+    }
 }

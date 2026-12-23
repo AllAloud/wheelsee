@@ -29,6 +29,14 @@ public enum NativeZoomPostLocation: String, Sendable, CaseIterable {
     }
 }
 
+/// Result of constructing and posting a native macOS Accessibility Zoom `CGEvent`.
+///
+/// Platform limitation: `CGEvent.post(tap:)` returns `Void`, and macOS provides no
+/// per-event acknowledgment of WindowServer delivery or actual visual magnification.
+/// `succeeded == true` strictly means the event was constructed in memory, private
+/// field 55 read back as `28`, and `CGEvent.post(tap:)` was invoked. Actual visual
+/// magnification MUST be established through attended calibration and re-verified
+/// whenever the macOS version, post destination, or native Zoom settings change.
 public struct NativeZoomEmitResult: Sendable, Equatable {
     public let succeeded: Bool
     public let constructStatus: Int32
@@ -46,6 +54,10 @@ public struct NativeZoomEmitResult: Sendable, Equatable {
 public final class NativeZoomAdapter: @unchecked Sendable {
     public let postLocation: NativeZoomPostLocation
     private let eventSource: CGEventSource?
+
+    public static var currentOSVersionString: String {
+        ProcessInfo.processInfo.operatingSystemVersionString
+    }
 
     public init(postLocation: NativeZoomPostLocation = .session) {
         self.postLocation = postLocation
@@ -73,8 +85,13 @@ public final class NativeZoomAdapter: @unchecked Sendable {
     }
 
     /// Constructs and posts one native macOS Accessibility Zoom event.
-    /// Returns `.succeeded == false` if construction or field-55 verification fails so
-    /// the caller MUST pass the original user event through untouched.
+    ///
+    /// Returns `.succeeded == false` if construction or field-55 readback verification fails
+    /// so the caller MUST pass the original user event through untouched and disarm.
+    ///
+    /// Note: `.ok` confirms in-memory construction, field-55 readback (`28`), and `CGEvent.post`
+    /// handoff ONLY — macOS offers no OS-level confirmation that Accessibility Zoom delivered
+    /// the event or changed screen magnification.
     public func emit(delta: NormalizedZoomDelta) -> NativeZoomEmitResult {
         let (maybeEvent, status) = constructEvent(for: delta)
         guard let event = maybeEvent, status == WSZoomConstructOK else {

@@ -17,6 +17,10 @@ public enum PassThroughReason: String, Sendable, Equatable {
     case hidCorrelationNoMatch
     case hidCorrelationAmbiguousConcurrentDevice
     case hidCorrelationSignMismatch
+    case experimentalRouteDisabled
+    case duplicateReceiverAmbiguous
+    case hidCorrelationConcurrentVerticalActivity
+    case hidCorrelationNonContinuousSynthetic
 }
 
 /// Deterministic decision produced by `ZoomClassifierEngine.classify(_:)`.
@@ -143,9 +147,34 @@ public struct BoundedHIDRingBuffer: Sendable, Equatable {
         return entry.sample
     }
 
-    /// Checks whether a fresh nonexclusive vendor-interface input report arrived for
-    /// `targetRegistryID` within `maxAgeNs`. Does not consume the sample because vendor
-    /// drivers (e.g., Logi Options+) interpolate multiple smooth scroll frames per report.
+    /// Checks whether the target device itself produced raw HID vertical wheel activity
+    /// within the silence window (used to avoid misattributing unrelated activity).
+    public func hasConcurrentVerticalActivity(
+        for targetRegistryID: UInt64,
+        at eventTimestampNs: UInt64,
+        silenceWindowNs: UInt64
+    ) -> Bool {
+        for i in 0..<capacity {
+            guard let entry = storage[i],
+                  entry.sample.registryEntryID == targetRegistryID,
+                  entry.sample.axis == .vertical else {
+                continue
+            }
+            let delta = eventTimestampNs >= entry.sample.timestampNs
+                ? (eventTimestampNs - entry.sample.timestampNs)
+                : (entry.sample.timestampNs - eventTimestampNs)
+            if delta <= silenceWindowNs {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Experimental opt-in helper: checks whether a fresh nonexclusive vendor-interface
+    /// input report arrived for `targetRegistryID` within `maxAgeNs`.
+    /// Note: passive vendor report presence alone cannot prove thumbwheel provenance against
+    /// unrelated vendor traffic or other `senderID == 0` synthetic scroll sources; callers
+    /// MUST gate this behind explicit experimental opt-in and fail open on any ambiguity.
     public func hasRecentVendorReport(
         targetRegistryID: UInt64,
         at eventTimestampNs: UInt64,
@@ -213,6 +242,8 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
     public mutating func updatePreferences(_ updated: WheelSeePreferences) {
         let wasEnabled = preferences.isEnabled
         let deviceChanged = preferences.selectedDeviceKey != updated.selectedDeviceKey
+        let postDestinationChanged = preferences.postDestination != updated.postDestination
+        let experimentalDisabled = preferences.allowExperimentalVendorCorrelation && !updated.allowExperimentalVendorCorrelation
         preferences = WheelSeePreferences(
             isEnabled: updated.isEnabled,
             direction: updated.direction,
@@ -221,9 +252,20 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             selectedDeviceKey: updated.selectedDeviceKey,
             selectedDeviceDisplayName: updated.selectedDeviceDisplayName,
             postDestination: updated.postDestination,
+            allowExperimentalVendorCorrelation: updated.allowExperimentalVendorCorrelation,
             autoRebindCalibration: updated.autoRebindCalibration
         )
-        if !updated.isEnabled && wasEnabled {
+        if postDestinationChanged {
+            invalidate(reason: .nativeRouteChanged)
+        } else if experimentalDisabled && (calibration?.attributionMode.isExperimental == true || preferences.autoRebindCalibration?.attributionMode.isExperimental == true) {
+            if preferences.autoRebindCalibration?.attributionMode.isExperimental == true {
+                preferences.autoRebindCalibration = nil
+            }
+            if calibration?.attributionMode.isExperimental == true {
+                calibration = nil
+            }
+            invalidate(reason: .userDisabled)
+        } else if !updated.isEnabled && wasEnabled {
             invalidate(reason: .userDisabled)
         } else if deviceChanged {
             invalidate(reason: .userChangedDevice)
@@ -267,9 +309,11 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         calibration = newCalibration
         preferences.selectedDeviceKey = newCalibration.localSelectionKey
         preferences.selectedDeviceDisplayName = newCalibration.displayName
-        if (newCalibration.attributionMode == .directSenderID
-            || newCalibration.attributionMode == .boundedVendorReportCorrelation)
-            && newCalibration.nativeZoomVerified {
+        let eligibleForAutoRebind = newCalibration.nativeZoomVerified
+            && (newCalibration.attributionMode == .directSenderID
+                || (newCalibration.attributionMode == .boundedVendorReportCorrelation
+                    && preferences.allowExperimentalVendorCorrelation))
+        if eligibleForAutoRebind {
             preferences.autoRebindCalibration = newCalibration
         }
         normalizer.reset()
@@ -278,18 +322,38 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         recomputeOperationalState()
     }
 
-    /// Safely rebinds a previously attended-calibrated `directSenderID` mouse to its fresh
-    /// live IORegistry entry & DriverKit sender IDs after USB/Bluetooth reconnect, sleep/wake,
-    /// or app relaunch — strictly when exactly ONE unambiguous non-trackpad device matches.
+    /// Safely rebinds a previously attended-calibrated mouse to its fresh live IORegistry
+    /// entry & DriverKit sender IDs after USB/Bluetooth reconnect, sleep/wake, or app relaunch
+    /// — strictly when unambiguous and the native zoom route / OS version has not changed.
     @discardableResult
-    public mutating func tryAutoRebind(nowUptimeNs: UInt64) -> Bool {
+    public mutating func tryAutoRebind(
+        nowUptimeNs: UInt64,
+        currentOSVersion: String? = nil
+    ) -> Bool {
         guard calibration == nil,
               preferences.isEnabled,
               permissions.isAuthorizedForActiveTap,
               let saved = preferences.autoRebindCalibration,
-              (saved.attributionMode == .directSenderID
-                || (saved.attributionMode == .boundedVendorReportCorrelation && permissions.inputMonitoringGranted)),
-              saved.nativeZoomVerified else {
+              saved.nativeZoomVerified,
+              saved.postDestination == preferences.postDestination else {
+            return false
+        }
+
+        if let savedOS = saved.osVersionString,
+           let currentOS = currentOSVersion,
+           savedOS != currentOS {
+            return false
+        }
+
+        switch saved.attributionMode {
+        case .directSenderID:
+            break
+        case .boundedVendorReportCorrelation:
+            guard preferences.allowExperimentalVendorCorrelation,
+                  permissions.inputMonitoringGranted else {
+                return false
+            }
+        case .boundedHIDCorrelation:
             return false
         }
 
@@ -308,6 +372,14 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         if candidates.count == 1 {
             matched = candidates[0]
         } else {
+            // Experimental vendor correlation can NEVER disambiguate duplicate receivers
+            // because senderID == 0 synthetic events carry no hardware port identity.
+            if saved.attributionMode.isExperimental {
+                return false
+            }
+            guard saved.locationID != 0 else {
+                return false
+            }
             let exactLocation = candidates.filter { $0.locationID == saved.locationID }
             guard exactLocation.count == 1 else {
                 return false
@@ -327,7 +399,9 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             attributionMode: saved.attributionMode,
             hidToEventSign: 1,
             nativeZoomVerified: true,
-            calibratedAtUptimeNs: nowUptimeNs
+            calibratedAtUptimeNs: nowUptimeNs,
+            postDestination: saved.postDestination,
+            osVersionString: currentOSVersion ?? saved.osVersionString
         )
         applyCalibration(rebound)
         return operationalState.isActive
@@ -359,6 +433,11 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         case .tapDisabledRepeatedly:
             preferences.isEnabled = false
             operationalState = .error("Event tap disabled repeatedly by macOS; paused safely")
+        case .nativeRouteChanged:
+            preferences.isEnabled = false
+            calibration = nil
+            preferences.autoRebindCalibration = nil
+            recomputeOperationalState()
         case .nativeRouteFailed:
             preferences.isEnabled = false
             preferences.autoRebindCalibration = nil
@@ -474,7 +553,9 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         }
         if snapshot.scrollPhase != 0 {
             let allowSyntheticDriverPhase = cal.attributionMode == .boundedVendorReportCorrelation
+                && preferences.allowExperimentalVendorCorrelation
                 && snapshot.senderID == 0
+                && snapshot.isContinuous
                 && (snapshot.scrollPhase == 1 || snapshot.scrollPhase == 2 || snapshot.scrollPhase == 4)
             if !allowSyntheticDriverPhase {
                 counters.passedThrough &+= 1
@@ -536,6 +617,11 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             }
 
         case .boundedVendorReportCorrelation:
+            // Experimental route MUST be explicitly enabled; otherwise fail open unconditionally.
+            guard preferences.allowExperimentalVendorCorrelation else {
+                counters.passedThrough &+= 1
+                return .passThrough(.experimentalRouteDisabled)
+            }
             if snapshot.senderID != 0 {
                 // If an event carries a positive hardware senderID (e.g., driver stopped or
                 // trackpad/other mouse), require an exact phaseless match on the selected device.
@@ -544,13 +630,37 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
                     return .passThrough(.unselectedOrUnknownSender)
                 }
             } else {
+                // Options+ synthetic horizontal scroll is continuous; discrete sender-0 synthetic
+                // events from other tools must pass through untouched.
+                guard snapshot.isContinuous else {
+                    counters.passedThrough &+= 1
+                    return .passThrough(.hidCorrelationNonContinuousSynthetic)
+                }
+                // Fail open whenever multiple receivers/devices with the same VID/PID are attached.
+                let sameModelCount = connectedDevices.values.reduce(into: 0) { count, dev in
+                    if !dev.isBuiltInOrTrackpad && dev.vendorID == cal.vendorID && dev.productID == cal.productID {
+                        count += 1
+                    }
+                }
+                if sameModelCount > 1 {
+                    counters.passedThrough &+= 1
+                    return .passThrough(.duplicateReceiverAmbiguous)
+                }
                 if hidBuffer.hasConcurrentOtherDeviceActivity(
                     excluding: cal.registryEntryID,
+                    at: snapshot.timestampNs,
+                    silenceWindowNs: max(otherDeviceSilenceWindowNs, vendorReportWindowNs)
+                ) {
+                    counters.passedThrough &+= 1
+                    return .passThrough(.hidCorrelationAmbiguousConcurrentDevice)
+                }
+                if hidBuffer.hasConcurrentVerticalActivity(
+                    for: cal.registryEntryID,
                     at: snapshot.timestampNs,
                     silenceWindowNs: otherDeviceSilenceWindowNs
                 ) {
                     counters.passedThrough &+= 1
-                    return .passThrough(.hidCorrelationAmbiguousConcurrentDevice)
+                    return .passThrough(.hidCorrelationConcurrentVerticalActivity)
                 }
                 guard hidBuffer.hasRecentVendorReport(
                     targetRegistryID: cal.registryEntryID,

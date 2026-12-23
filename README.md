@@ -8,12 +8,12 @@ WheelSee is part of the [AllAloud](https://github.com/AllAloud) accessibility ec
 
 ## Status
 
-**Pre-release candidate (Gate A feasible on Logi Bolt Driver-free and Logi Bolt + Logi Options+ `3.10.1050079`; overall release HOLD pending remaining Gate B/C qualification or owner scope narrowing).**
+**Pre-release candidate (`HOLD` pending final attended physical qualification, quality/soak/VoiceOver gates, and Developer ID signing/notarization).**
 
-- **Physically verified (attended on `MacBookPro18,2` arm64, macOS `27.2.1` build `26B131`)**:
-  - **Logitech MX Master 4 via Logi Bolt USB Receiver (Driver-free)**: smooth native macOS full-screen Accessibility Zoom in and out via `Session Tap` (`field 55 = 28`, zero keyboard modifier injection), `directSenderID` attribution via DriverKit descendant `IOHIDEventService`, direction/sensitivity tuning, and automatic reconnect rebinding across USB ports.
-  - **Logitech MX Master 4 via Logi Bolt USB Receiver + Logi Options+ `3.10.1050079`**: live full-screen Accessibility Zoom alongside Options+ using nonexclusive `boundedVendorReportCorrelation` (requires **Input Monitoring** permission; zero HID++ commands sent and zero payload bytes read). Because Options+ sends continuous pixel deltas with its own speed/direction settings, tune WheelSee's **Sensitivity** and **Zoom Direction** controls to taste.
-- **Not yet qualified (`NOT RUN / HOLD`)**: Bluetooth transport, OpenLogi, formal >= 1,000 mixed physical event count, 10-minute idle CPU / 1-hour soak, VoiceOver/keyboard audit, and Developer ID signing/notarization. See [2026-12-22 MX Master 4 qualification receipt](docs/qualification/2026-12-22-mx-master-4-qualification-receipt.md).
+- **Previously attended-verified (2026-12-22 on `MacBookPro18,2` arm64, macOS `27.2.1` build `26B131`; re-qualification on hardened candidate required)**:
+  - **Logitech MX Master 4 via Logi Bolt USB Receiver (Driver-free)**: smooth native macOS full-screen Accessibility Zoom in and out via `Session Tap` (`field 55 = 28`, zero keyboard modifier injection), `directSenderID` attribution via DriverKit descendant `IOHIDEventService` (Accessibility permission only), direction/sensitivity tuning, and unambiguous automatic reconnect rebinding across USB ports.
+  - **Logitech MX Master 4 via Logi Bolt USB Receiver + Logi Options+ `3.10.1050079` — Experimental (off by default, fails open)**: Options+ strips hardware `senderID` and diverts the thumbwheel over a vendor HID interface (`0xFF00`). Because passive vendor-report observation cannot independently exclude unrelated vendor traffic or other `senderID == 0` synthetic scroll sources, WheelSee **fails open by default** and gates `boundedVendorReportCorrelation` behind an explicit **Experimental Logi Options+ Correlation** opt-in (requires **Input Monitoring**; fails open on duplicate receivers, concurrent vertical/other-device activity, or discrete synthetic scrolls; zero HID++ commands sent and zero payload bytes read).
+- **Not yet qualified (`NOT RUN / HOLD`)**: Bluetooth transport (driver-free, Options+, OpenLogi), Logi Bolt + OpenLogi, formal >= 1,000 mixed physical event count with zero unintended captures, Natural Scrolling ON/OFF matrix, active release callback p95, 10-minute idle CPU average, 1-hour mixed soak, VoiceOver/keyboard-only audit, clean install/uninstall verification, and Developer ID signing + Apple notarization/stapling. See [2026-12-23 qualification receipt](docs/qualification/2026-12-23-wheelsee-0.1.0-qualification-receipt.md) and [2026-12-22 feasibility receipt](docs/qualification/2026-12-22-mx-master-4-qualification-receipt.md).
 
 ## Build, test, and package locally (macOS 13+ / Swift 5.10+)
 
@@ -21,11 +21,18 @@ WheelSee is part of the [AllAloud](https://github.com/AllAloud) accessibility ec
 # Build debug & release (-warnings-as-errors), run 12,000+ deterministic tests & core benchmark
 ./scripts/build-and-test.sh
 
-# Assemble reproducible ad-hoc signed build/WheelSee.app (for local testing only)
+# Assemble reproducible ad-hoc signed build/WheelSee.app + zip (local development/testing ONLY)
+./scripts/package-app.sh
+
+# Assemble a distributable Developer ID signed, notarized, and stapled release (requires Apple Developer credentials)
+CODESIGN_IDENTITY="Developer ID Application: <Team Name> (<TEAMID>)" \
+NOTARY_PROFILE="<keychain-notarytool-profile>" \
 ./scripts/package-app.sh
 ```
 
-> **Signing, Accessibility & distribution note:** Local builds created by `./scripts/package-app.sh` default to an ad-hoc signature (`-`) intended strictly for local development and attended hardware testing. Because rebuilding an ad-hoc app changes its code signature hash, macOS Accessibility requires removing (`−`) and re-adding (`+`) `build/WheelSee.app` in **System Settings → Privacy & Security → Accessibility** after a local rebuild. Distributable releases require Developer ID signing and Apple notarization (`CODESIGN_IDENTITY="..." ./scripts/package-app.sh`) after physical qualification and maintainer signoff.
+> **Signing, Accessibility & distribution note:**
+> - **Ad-hoc (`CODESIGN_IDENTITY="-"`, default)** and **Apple Development** signatures are strictly for local development and attended hardware testing — they are **not** distributable releases. Rebuilding an ad-hoc app changes its code signature hash, so macOS Accessibility requires removing (`−`) and re-adding (`+`) `build/WheelSee.app` in **System Settings → Privacy & Security → Accessibility** after a local rebuild.
+> - **Distributable releases** require a `Developer ID Application` certificate, hardened runtime (`--options runtime --timestamp`), Apple notarization (`xcrun notarytool submit --wait`), and stapling (`xcrun stapler staple`). No Developer ID certificate or `notarytool` profile is stored in this repository.
 
 ## Intended experience (once hardware-qualified)
 
@@ -43,7 +50,8 @@ Ordinary vertical scrolling, built-in trackpad gestures, other mice, keyboard sh
 - [Research and source admission](docs/research/source-admission.md)
 - [Physical device qualification plan](docs/qualification/hardware-test-plan.md)
 - [Attended hardware runbook](docs/qualification/attended-hardware-runbook.md)
-- [MX Master 4 physical qualification receipt (2026-12-22)](docs/qualification/2026-12-22-mx-master-4-qualification-receipt.md)
+- [Qualification receipt (2026-12-23 hardened candidate)](docs/qualification/2026-12-23-wheelsee-0.1.0-qualification-receipt.md)
+- [MX Master 4 physical feasibility receipt (2026-12-22)](docs/qualification/2026-12-22-mx-master-4-qualification-receipt.md)
 - [Software & CI qualification receipt (pre-hardware HOLD)](docs/qualification/ci-software-qualification-receipt.md)
 - [Architecture decision records](openspec/adr/README.md)
 - [Active OpenSpec change](openspec/changes/implement-native-thumbwheel-zoom/proposal.md)

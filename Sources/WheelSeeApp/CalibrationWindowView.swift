@@ -82,6 +82,16 @@ struct CalibrationWindowView: View {
                         .accessibilityHint("Opens System Settings to Privacy and Security Input Monitoring.")
                     }
 
+                    Toggle(
+                        "Allow Experimental Logi Options+ Correlation",
+                        isOn: Binding(
+                            get: { controller.preferences.allowExperimentalVendorCorrelation },
+                            set: { controller.setAllowExperimentalVendorCorrelation($0) }
+                        )
+                    )
+                    .font(.caption)
+                    .accessibilityHint("Off by default. Enables experimental vendor-report correlation when Logi Options+ strips hardware sender IDs.")
+
                     HStack {
                         Text("macOS Native Zoom:")
                         Spacer()
