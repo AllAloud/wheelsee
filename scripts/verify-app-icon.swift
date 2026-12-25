@@ -15,7 +15,8 @@ for size in [16, 32, 128, 256, 512] {
     for scale in [1, 2] {
         let name = "icon_\(size)x\(size)\(scale == 2 ? "@2x" : "").png"
         let pixels = size * scale
-        guard let bitmap = NSBitmapImageRep(contentsOfFile: decoded.appendingPathComponent(name).path),
+        guard let png = try? Data(contentsOf: decoded.appendingPathComponent(name)),
+              let bitmap = NSBitmapImageRep(data: png),
               bitmap.pixelsWide == pixels, bitmap.pixelsHigh == pixels, bitmap.hasAlpha else { fail("Missing or invalid native icon representation: \(name)") }
         for x in [0, pixels - 1] { for y in [0, pixels - 1] {
             guard let color = bitmap.colorAt(x: x, y: y), color.alphaComponent < 0.001 else { fail("Opaque corner in \(name)") }

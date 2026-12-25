@@ -5,7 +5,7 @@ final class AppIconTests: XCTestCase {
     func testTransparentAppIconMaster() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let url = root.appendingPathComponent("assets/WheelSeeAppIcon.png")
-        let bitmap = try XCTUnwrap(NSBitmapImageRep(contentsOfFile: url.path))
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try Data(contentsOf: url)))
         XCTAssertEqual(bitmap.pixelsWide, 1024)
         XCTAssertEqual(bitmap.pixelsHigh, 1024)
         XCTAssertTrue(bitmap.hasAlpha)
