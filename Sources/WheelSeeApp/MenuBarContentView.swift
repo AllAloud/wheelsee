@@ -5,7 +5,7 @@ import WheelSeeMacOS
 
 struct MenuBarContentView: View {
     @ObservedObject var controller: WheelSeeController
-    @Environment(\.openWindow) private var openWindow
+    let openCalibration: () -> Void
     @State private var showSetupGuide = false
 
     private var eligibleMice: [DeviceFingerprint] {
@@ -170,19 +170,7 @@ struct MenuBarContentView: View {
             }
 
             Button {
-                NSApp.setActivationPolicy(.regular)
-                if #available(macOS 14.0, *) {
-                    NSApplication.shared.activate()
-                } else {
-                    NSApplication.shared.activate(ignoringOtherApps: true)
-                }
-                openWindow(id: "calibration")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    if let win = NSApp.windows.first(where: { $0.title == "WheelSee Calibration" }) {
-                        win.orderFrontRegardless()
-                        win.makeKeyAndOrderFront(nil)
-                    }
-                }
+                openCalibration()
             } label: {
                 Label(controller.preferences.autoRebindCalibration == nil ? "Set Up WheelSee…" : "Recalibrate…", systemImage: "scope")
                     .frame(maxWidth: .infinity)

@@ -5,3 +5,7 @@
 - [ ] Qualify non-suppression policy and preservation of positively attributed phase envelope; prove unchanged unrelated events and fail-open error path.
 - [ ] Run strict OpenSpec validation, macOS Intel and ARM CI and packaging; inspect results.
 - [ ] Attended MX Master 4 Options+ reboot/relaunch, vertical freeze, recovery after other input, and safe disable A/B checks. Keep release HOLD until verified. No other device required for owner qualification.
+
+- [ ] Qualify conditional permission navigation, automatic advance, durable pending checkpoint and permission-triggered relaunch with real Mac UI acceptance; no stale capture or native confirmation.
+- [ ] Verify compact setup layout and new clear-corner icon at Finder sizes, including light/dark appearance.
+- [ ] Record owner A/B input findings without attributing the Options+ zoomed vertical misrouting to WheelSee; verify normal use and cold restart.

@@ -4,7 +4,8 @@ The original WheelSee mark combines an eye and a scroll-wheel pupil, representin
 
 - `wheelsee-mark.svg`: source vector art
 - `wheelsee-mark.png`: 1024 × 1024 transparent PNG for GitHub and documentation
-- `WheelSee.icns`: multi-resolution macOS bundle icon
+- `WheelSeeAppIcon.svg` / `WheelSeeAppIcon.png`: dedicated transparent-corner, shadow-free app icon; the stronger eye remains legible at Finder sizes.
+- `WheelSee.icns`: eleven RGBA resolutions including native 16px (1x); generated from the app-icon PNG using `python3 scripts/generate-app-icon.py` (maintainer-only Pillow tool, no runtime dependency). The PNG is rasterized from the SVG.
 
 ## Menu-bar artwork
 

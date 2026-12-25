@@ -3,14 +3,36 @@ import SwiftUI
 import WheelSeeCore
 import WheelSeeMacOS
 
+@MainActor
+private enum WheelSeeRuntime {
+    static let controller = WheelSeeController(autoStart: true)
+    static let calibration = CalibrationWindowCoordinator(controller: controller)
+}
+
+@MainActor
+final class WheelSeeAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // The menu is not necessarily opened after a permission-triggered relaunch.
+        WheelSeeRuntime.calibration.resumeIfPending()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        WheelSeeRuntime.calibration.beginTermination()
+        return .terminateNow
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+}
+
 @main
 @MainActor
 struct WheelSeeApp: App {
-    @StateObject private var controller = WheelSeeController(autoStart: true)
+    @NSApplicationDelegateAdaptor(WheelSeeAppDelegate.self) private var appDelegate
+    @StateObject private var controller = WheelSeeRuntime.controller
 
     var body: some Scene {
         MenuBarExtra {
-            MenuBarContentView(controller: controller)
+            MenuBarContentView(controller: controller, openCalibration: { WheelSeeRuntime.calibration.show() })
                 .onAppear {
                     controller.startServices()
                 }
@@ -24,29 +46,6 @@ struct WheelSeeApp: App {
         }
         .menuBarExtraStyle(.window)
 
-        Window("WheelSee Calibration", id: "calibration") {
-            CalibrationWindowView(controller: controller)
-                .frame(minWidth: 460, minHeight: 470)
-                .onAppear {
-                    controller.startServices()
-                    NSApp.setActivationPolicy(.regular)
-                    if #available(macOS 14.0, *) {
-                        NSApplication.shared.activate()
-                    } else {
-                        NSApplication.shared.activate(ignoringOtherApps: true)
-                    }
-                    DispatchQueue.main.async {
-                        if let win = NSApp.windows.first(where: { $0.title == "WheelSee Calibration" }) {
-                            win.orderFrontRegardless()
-                            win.makeKeyAndOrderFront(nil)
-                        }
-                    }
-                }
-                .onDisappear {
-                    NSApp.setActivationPolicy(.accessory)
-                }
-        }
-        .windowResizability(.contentSize)
     }
 
 }

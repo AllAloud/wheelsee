@@ -1,45 +1,24 @@
 import AppKit
+import Combine
 import SwiftUI
 import WheelSeeCore
 import WheelSeeMacOS
 
-/// One task at a time. Full-size controls and plain text convey every change
-/// independently of color, icons, or animation.
+/// A compact, attended wizard. Permission pages appear only when required;
+/// a persisted checkpoint restores navigation, never permission or live evidence.
+@MainActor
 struct CalibrationWindowView: View {
     @ObservedObject var controller: WheelSeeController
-    @Environment(\.dismiss) private var dismiss
+    let resumeStore: SetupResumeStore
+    let onClose: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var step: Step = .chooseMouse
+    @State private var step: SetupCheckpoint.Stage = .chooseMouse
+    @State private var checkpoint = SetupCheckpoint()
     @State private var selectedRegistryID: UInt64?
-    @State private var completed = false
-
-    private enum Step: Int, CaseIterable {
-        case chooseMouse, accessibility, inputMonitoring, nativeZoom, rollWheel, tryZoom, done
-
-        var title: String {
-            switch self {
-            case .chooseMouse: return "Choose your mouse"
-            case .accessibility: return "Allow WheelSee"
-            case .inputMonitoring: return "Connect the thumbwheel"
-            case .nativeZoom: return "Set up Mac Zoom"
-            case .rollWheel: return "Give the wheel a turn"
-            case .tryZoom: return "See the difference"
-            case .done: return "You're ready!"
-            }
-        }
-
-        var icon: String {
-            switch self {
-            case .chooseMouse: return "computermouse.fill"
-            case .accessibility: return "hand.raised.fill"
-            case .inputMonitoring: return "antenna.radiowaves.left.and.right"
-            case .nativeZoom: return "magnifyingglass"
-            case .rollWheel: return "arrow.left.and.right"
-            case .tryZoom: return "plus.magnifyingglass"
-            case .done: return "checkmark.seal.fill"
-            }
-        }
-    }
+    @State private var resumeWaitingForDevice = false
+    @State private var initialized = false
+    @State private var storageError = false
+    @AccessibilityFocusState private var titleFocused: Bool
 
     private var eligibleMice: [DeviceFingerprint] {
         controller.connectedDevices.filter { !$0.isBuiltInOrTrackpad }
@@ -47,273 +26,303 @@ struct CalibrationWindowView: View {
 
     private var targetDevice: DeviceFingerprint? {
         if let id = selectedRegistryID,
-           let mouse = eligibleMice.first(where: { $0.registryEntryID == id }) {
-            return mouse
+           let mouse = eligibleMice.first(where: { $0.registryEntryID == id }) { return mouse }
+        if let key = checkpoint.selectedDeviceKey {
+            let matches = eligibleMice.filter { $0.localSelectionKey == key }
+            return matches.count == 1 ? matches.first : nil
         }
         if let key = controller.preferences.selectedDeviceKey {
-            let matched = eligibleMice.filter { $0.localSelectionKey == key }
-            if matched.count == 1 { return matched.first }
+            let matches = eligibleMice.filter { $0.localSelectionKey == key }
+            if matches.count == 1 { return matches.first }
         }
         return eligibleMice.count == 1 ? eligibleMice.first : nil
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            VStack(alignment: .leading, spacing: 7) {
-                Text(step == .done ? "Setup complete" : "One-time setup · Step \(step.rawValue + 1) of 6")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                ProgressView(value: min(6, Double(step.rawValue + 1)), total: 6)
-                    .accessibilityLabel("Setup progress")
-                    .accessibilityValue(step == .done ? "Complete" : "Step \(step.rawValue + 1) of 6")
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 29, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 50, height: 50)
+                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(step == .done ? "Setup complete" : "One-time setup")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(title).font(.title2.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityFocused($titleFocused)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
             }
-            Image(systemName: step.icon)
-                .font(.system(size: 46, weight: .medium))
-                .foregroundStyle(Color.accentColor)
-                .frame(height: 60)
-                .accessibilityHidden(true)
-
-            Text(step.title)
-                .font(.system(size: 27, weight: .semibold))
-                .accessibilityAddTraits(.isHeader)
-                .fixedSize(horizontal: false, vertical: true)
-
-            stepContent
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            Spacer(minLength: 12)
-            Divider()
-
-            HStack(spacing: 12) {
-                if step != .done {
-                    Button("Cancel") { close() }
-                        .keyboardShortcut(.cancelAction)
-                        .accessibilityHint("Leaves normal mouse input intact.")
-                    if step.rawValue > 0 {
-                        Button("Back") { goBack() }
+            ProgressView(value: Double(step.rawValue + 1), total: 7)
+                .accessibilityLabel("Setup progress")
+                .accessibilityValue(step == .done ? "Complete" : title)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 9) {
+                    stepContent
+                    if storageError {
+                        Label("Couldn't save setup progress. Try again before opening System Settings.", systemImage: "exclamationmark.circle")
+                            .font(.callout).foregroundStyle(.red)
                     }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 2)
+            }
+            .frame(maxHeight: .infinity)
+            Divider()
+            HStack(spacing: 10) {
+                if step != .done {
+                    Button("Cancel") { cancelAndClose() }.keyboardShortcut(.cancelAction)
+                    if step != .chooseMouse { Button("Back") { goBack() } }
                 }
                 Spacer()
                 primaryAction
             }
             .controlSize(.large)
         }
-        .padding(24)
-        .frame(width: 460)
-        .frame(minHeight: 470)
-        .onAppear { controller.refreshPermissions() }
+        .padding(18)
+        .frame(minWidth: 300, minHeight: 240)
+        .onAppear { restoreNavigation() }
+        .onDisappear { initialized = false }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            controller.refreshPermissions()
+            if initialized { controller.refreshPermissions(); reconcile() }
         }
-        .onDisappear {
-            if !completed { controller.cancelCalibration() }
+        .onReceive(controller.$permissions.removeDuplicates()) { _ in
+            Task { @MainActor in if initialized { reconcile() } }
+        }
+        .onReceive(controller.$connectedDevices.removeDuplicates()) { _ in
+            Task { @MainActor in if initialized { reconcile() } }
+        }
+        .onReceive(controller.$calibrationProgress.removeDuplicates()) { progress in
+            guard step == .rollWheel, progress.attributionReady else { return }
+            Task { @MainActor in
+                guard initialized, step == .rollWheel, controller.calibrationProgress.attributionReady else { return }
+                controller.stopListening()
+                transition(.tryZoom)
+            }
+        }
+        // Bounded polling only while a missing-permission page is visible. No
+        // running wizard means no extra timer or permission polling overhead.
+        .task(id: step) {
+            guard step == .accessibility || step == .inputMonitoring else { return }
+            while !Task.isCancelled {
+                let current = PermissionService.currentSnapshot(inputMonitoringRequired: controller.permissions.inputMonitoringRequired)
+                if current != controller.permissions { controller.refreshPermissions() }
+                reconcile()
+                do { try await Task.sleep(nanoseconds: 400_000_000) } catch { break }
+            }
         }
     }
 
-    @ViewBuilder
-    private var stepContent: some View {
+    private var title: String {
+        switch step {
+        case .chooseMouse: return "Choose your mouse"
+        case .accessibility: return "Allow Accessibility"
+        case .inputMonitoring: return "Allow Input Monitoring"
+        case .nativeZoom: return "Set up Mac Zoom"
+        case .rollWheel: return "Turn your thumbwheel"
+        case .tryZoom: return "Try your new zoom"
+        case .done: return "You're ready!"
+        }
+    }
+
+    private var icon: String {
+        switch step {
+        case .chooseMouse: return "computermouse.fill"
+        case .accessibility: return "hand.raised.fill"
+        case .inputMonitoring: return "antenna.radiowaves.left.and.right"
+        case .nativeZoom: return "magnifyingglass"
+        case .rollWheel: return "arrow.left.and.right"
+        case .tryZoom: return "plus.magnifyingglass"
+        case .done: return "checkmark.seal.fill"
+        }
+    }
+
+    @ViewBuilder private var stepContent: some View {
         switch step {
         case .chooseMouse:
-            Text("Pick the mouse whose side wheel should zoom your Mac.")
-                .font(.body)
+            Text("Choose the mouse whose side wheel should zoom your Mac.")
             if eligibleMice.isEmpty {
-                Text("Connect your mouse, then click Refresh.")
-                    .foregroundStyle(.secondary)
+                Text("Connect your mouse to continue.").foregroundStyle(.secondary)
                 Button("Refresh") { controller.refreshPermissions() }
             } else {
                 Picker("Mouse", selection: Binding<UInt64?>(
-                    get: { targetDevice?.registryEntryID },
-                    set: { selectedRegistryID = $0 }
+                    get: { targetDevice?.registryEntryID }, set: { selectedRegistryID = $0; resumeWaitingForDevice = false }
                 )) {
                     Text("Select a mouse").tag(Optional<UInt64>.none)
-                    ForEach(eligibleMice) { device in
-                        Text(device.displayName).tag(Optional(device.registryEntryID))
-                    }
+                    ForEach(eligibleMice) { Text($0.displayName).tag(Optional($0.registryEntryID)) }
                 }
-                .pickerStyle(.radioGroup)
+                .pickerStyle(.menu)
                 .accessibilityLabel("Mouse to calibrate")
             }
-
         case .accessibility:
-            Text("macOS needs your permission to turn the thumbwheel into native screen zoom.")
-                .font(.body)
-            permissionStatus(controller.permissions.accessibilityGranted, label: "Accessibility")
-            Text("Enable WheelSee in Privacy & Security → Accessibility. Come back here when you're done.")
+            Text("WheelSee needs permission to control your Mac's native screen zoom.")
+            Text("Turn on WheelSee in Accessibility settings. Setup continues automatically when access is granted.")
                 .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Button("Open Accessibility Settings") { PermissionService.openAccessibilitySettings() }
-
         case .inputMonitoring:
-            Text("For Logitech Options+ and other software-managed wheels, input monitoring helps identify your mouse.")
-                .font(.body)
-            permissionStatus(controller.permissions.inputMonitoringGranted, label: "Input Monitoring")
-            Button("Open Input Monitoring Settings") { PermissionService.openInputMonitoringSettings() }
-            Button("Continue without this permission") { advance(to: .nativeZoom) }
-                .font(.callout)
-                .disabled(controller.permissions.inputMonitoringGranted)
-                .accessibilityHint("Suitable for mice whose hardware sender is directly identifiable.")
-
+            Text("Input Monitoring helps WheelSee recognize the thumbwheel when Logitech Options+ is running.")
+            Text("If macOS asks you to quit and reopen, WheelSee will resume this setup automatically.")
+                .foregroundStyle(.secondary)
+            Button("Continue without this permission") {
+                checkpoint.inputMonitoringSkipped = true
+                if persist() { advanceAfterPermissions() }
+            }
+            .font(.callout)
+            .accessibilityHint("Only directly identifiable mouse input can work without this permission.")
         case .nativeZoom:
-            Text("In Accessibility → Zoom, enable “Use scroll gesture with modifier keys to zoom”.")
-                .font(.body)
-                .fixedSize(horizontal: false, vertical: true)
-            Button {
-                PermissionService.openAccessibilityZoomSettings()
-            } label: {
+            Text("Enable ‘Use scroll gesture with modifier keys to zoom’ in macOS Accessibility → Zoom, if you haven't already.")
+            Button { PermissionService.openAccessibilityZoomSettings() } label: {
                 Label("Open Zoom Settings", systemImage: "gearshape")
             }
-            Text("WheelSee uses your Mac's existing magnification. If you already use it, simply continue.")
-                .foregroundStyle(.secondary)
-
+            Text("Already use Mac Zoom? Continue to test your wheel.").foregroundStyle(.secondary)
         case .rollWheel:
-            Text("Roll only the side wheel left and right, a few gentle turns. Keep the other mouse and trackpad still.")
-                .font(.body)
-                .fixedSize(horizontal: false, vertical: true)
+            Text("Roll only the side wheel left and right a few times. Keep other mice and the trackpad still.")
             let progress = controller.calibrationProgress
-            HStack(spacing: 20) {
+            HStack(spacing: 12) {
                 Image(systemName: progress.attributionReady ? "checkmark.circle.fill" : "circle.dashed")
-                    .font(.system(size: 46))
-                    .foregroundStyle(progress.attributionReady ? Color.green : Color.accentColor)
+                    .font(.system(size: 32)).foregroundStyle(progress.attributionReady ? Color.green : Color.accentColor)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(progress.attributionReady ? "Wheel detected!" : "Listening for your wheel")
-                        .font(.title3.weight(.semibold))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(progress.attributionReady ? "Wheel detected" : "Listening for your wheel").font(.headline)
                     ProgressView(value: progress.attributionReady ? 2 : min(1, Double(max(progress.directSenderMatches, progress.hidCorrelatedMatches))), total: 2)
                         .accessibilityLabel(progress.attributionReady ? "Wheel verified" : "Waiting for verified wheel movement")
                 }
             }
-            .padding(10)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
-            Text(progress.statusMessage)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            .padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+            Text(progress.statusMessage).font(.callout).foregroundStyle(.secondary)
             HStack {
                 Button("Try again") { startListening() }
                 if !controller.permissions.inputMonitoringGranted {
-                    Button("Allow Input Monitoring") { advance(to: .inputMonitoring) }
+                    Button("Allow Input Monitoring") {
+                        controller.cancelCalibration(); checkpoint.inputMonitoringSkipped = false
+                        if persist() { transition(.inputMonitoring) }
+                    }
                 }
             }
-
         case .tryZoom:
             Text("Try one small zoom-in. Did the entire screen get larger?")
-                .font(.body)
-            if controller.calibrationProgress.nativeZoomTestSent {
-                Label("Zoom test sent", systemImage: "checkmark.circle")
-                    .font(.headline)
-            }
             HStack {
                 Button("Try zoom") { controller.runAttendedZoomPulseTest(direction: 20) }
-                    .buttonStyle(.bordered)
                     .disabled(!controller.calibrationProgress.attributionReady)
                 Button("Restore zoom") { controller.runAttendedZoomPulseTest(direction: -20) }
                     .disabled(!controller.calibrationProgress.nativeZoomTestSent)
             }
-            Text(controller.calibrationProgress.statusMessage)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Text(controller.calibrationProgress.statusMessage).font(.callout).foregroundStyle(.secondary)
             Button("Not working? Try the other zoom route") {
-                let alternative: ZoomPostDestination = controller.preferences.postDestination == .session ? .hid : .session
-                controller.setPostDestination(alternative)
+                let other: ZoomPostDestination = controller.preferences.postDestination == .session ? .hid : .session
+                controller.setPostDestination(other)
             }
-            .font(.callout)
-            .disabled(!controller.calibrationProgress.attributionReady)
-            Text("You can also use your normal macOS Zoom shortcut to restore the screen.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
+            .font(.callout).disabled(!controller.calibrationProgress.attributionReady)
+            Button("Open Zoom Settings") { PermissionService.openAccessibilityZoomSettings() }.font(.callout)
         case .done:
-            Text("Your calibration is saved. WheelSee remembers your mouse and restores the setup after a normal restart or reconnect.")
-                .font(.body)
-                .fixedSize(horizontal: false, vertical: true)
-            Text("Use the side wheel to zoom. The regular wheel and trackpad continue to scroll.")
-                .foregroundStyle(.secondary)
+            Text("Your calibration is saved. WheelSee remembers your mouse after a normal restart or reconnect.")
+            Text("Use the side wheel to zoom. Other input passes through unchanged.").foregroundStyle(.secondary)
             Toggle("Start WheelSee when I sign in", isOn: Binding(
-                get: { controller.preferences.launchAtLogin },
-                set: { controller.setLaunchAtLogin($0) }
+                get: { controller.preferences.launchAtLogin }, set: { controller.setLaunchAtLogin($0) }
             ))
-            if let error = controller.lastLoginItemError {
-                Text(error).font(.caption).foregroundStyle(.red)
-            }
+            if let error = controller.lastLoginItemError { Text(error).font(.caption).foregroundStyle(.red) }
         }
     }
 
-    private func permissionStatus(_ granted: Bool, label: String) -> some View {
-        Label(granted ? "\(label) granted" : "\(label) not granted",
-              systemImage: granted ? "checkmark.circle.fill" : "exclamationmark.circle")
-            .font(.headline)
-            .foregroundStyle(granted ? Color.green : Color.orange)
-    }
-
-    @ViewBuilder
-    private var primaryAction: some View {
+    @ViewBuilder private var primaryAction: some View {
         switch step {
         case .chooseMouse:
-            Button("Next") { advance(to: .accessibility) }
-                .disabled(targetDevice == nil)
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
+            Button("Continue") { chooseMouse() }.disabled(targetDevice == nil)
+                .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
         case .accessibility:
-            Button(controller.permissions.accessibilityGranted ? "Next" : "Allow") {
-                if controller.permissions.accessibilityGranted {
-                    advance(to: .inputMonitoring)
-                } else {
-                    _ = PermissionService.requestAccessibilityPermissionPrompt()
-                    PermissionService.openAccessibilitySettings()
-                    controller.refreshPermissions()
-                }
-            }
-            .buttonStyle(.borderedProminent)
-            .keyboardShortcut(.defaultAction)
+            Button("Open Accessibility Settings") {
+                guard persist() else { return }
+                _ = PermissionService.requestAccessibilityPermissionPrompt()
+                PermissionService.openAccessibilitySettings()
+                controller.refreshPermissions(); reconcile()
+            }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
         case .inputMonitoring:
-            Button(controller.permissions.inputMonitoringGranted ? "Next" : "Allow") {
-                if controller.permissions.inputMonitoringGranted {
-                    advance(to: .nativeZoom)
-                } else {
-                    _ = PermissionService.requestInputMonitoringPermissionPrompt()
-                    PermissionService.openInputMonitoringSettings()
-                    controller.refreshPermissions()
-                }
-            }
-            .buttonStyle(.borderedProminent)
-            .keyboardShortcut(.defaultAction)
+            Button("Open Input Monitoring Settings") {
+                guard persist() else { return }
+                _ = PermissionService.requestInputMonitoringPermissionPrompt()
+                PermissionService.openInputMonitoringSettings()
+                controller.refreshPermissions(); reconcile()
+            }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
         case .nativeZoom:
-            Button("Next") { advance(to: .rollWheel) }
-                .disabled(!controller.permissions.accessibilityGranted || targetDevice == nil)
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
+            Button("Continue") {
+                checkpoint.nativeZoomAcknowledged = true
+                if persist() { advanceAfterPermissions() }
+            }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
         case .rollWheel:
-            Button("Next") {
-                controller.stopListening()
-                advance(to: .tryZoom)
-            }
-            .disabled(!controller.calibrationProgress.attributionReady)
-            .buttonStyle(.borderedProminent)
-            .keyboardShortcut(.defaultAction)
+            Button("Continue") { controller.stopListening(); transition(.tryZoom) }
+                .disabled(!controller.calibrationProgress.attributionReady)
+                .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
         case .tryZoom:
             Button("Yes, it worked!") {
                 if controller.confirmCalibrationAndEnable(enableImmediately: true) {
-                    completed = true
-                    advance(to: .done)
-                } else if !controller.calibrationProgress.attributionReady {
-                    advance(to: .rollWheel)
-                }
+                    resumeStore.clear(); transition(.done)
+                } else if !controller.calibrationProgress.attributionReady { transition(.rollWheel) }
             }
             .disabled(!controller.calibrationProgress.attributionReady || !controller.calibrationProgress.nativeZoomTestSent)
-            .buttonStyle(.borderedProminent)
-            .keyboardShortcut(.defaultAction)
+            .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
         case .done:
-            Button("Done") { dismiss() }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
+            Button("Done") { resumeStore.clear(); onClose() }
+                .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
         }
     }
 
-    private func advance(to next: Step) {
+    private func restoreNavigation() {
+        guard !initialized else { return }
+        controller.refreshPermissions()
+        if let saved = resumeStore.load() {
+            checkpoint = saved
+            resumeWaitingForDevice = saved.selectedDeviceKey != nil
+        }
+        initialized = true
+        if resumeWaitingForDevice, targetDevice != nil { resumeWaitingForDevice = false; advanceAfterPermissions() }
+    }
+
+    private func chooseMouse() {
+        guard let device = targetDevice else { return }
+        selectedRegistryID = device.registryEntryID
+        resumeWaitingForDevice = false
+        let alreadyVerified = controller.preferences.autoRebindCalibration.map {
+            $0.localSelectionKey == device.localSelectionKey && $0.nativeZoomVerified && $0.osVersionString == NativeZoomAdapter.currentOSVersionString
+        } ?? false
+        checkpoint = SetupCheckpoint(selectedDeviceKey: device.localSelectionKey, nativeZoomAcknowledged: alreadyVerified)
+        controller.refreshPermissions()
+        if persist() { advanceAfterPermissions() }
+    }
+
+    @discardableResult private func persist() -> Bool {
+        storageError = !resumeStore.save(checkpoint)
+        return !storageError
+    }
+
+    private func advanceAfterPermissions() {
+        transition(checkpoint.nextStage(deviceIsAvailable: targetDevice != nil, permissions: controller.permissions))
+    }
+
+    private func reconcile() {
+        guard initialized, step != .done else { return }
+        if step == .chooseMouse {
+            if resumeWaitingForDevice, targetDevice != nil { resumeWaitingForDevice = false; advanceAfterPermissions() }
+            return
+        }
+        if targetDevice == nil {
+            controller.cancelCalibration(); resumeWaitingForDevice = true; transition(.chooseMouse); return
+        }
+        if !controller.permissions.accessibilityGranted && step != .accessibility {
+            controller.cancelCalibration(); transition(.accessibility); return
+        }
+        if step == .accessibility && controller.permissions.accessibilityGranted { advanceAfterPermissions() }
+        else if step == .inputMonitoring && controller.permissions.inputMonitoringGranted { advanceAfterPermissions() }
+    }
+
+    private func transition(_ next: SetupCheckpoint.Stage) {
+        guard next != step else { return }
         if reduceMotion { step = next }
-        else { withAnimation(.easeInOut(duration: 0.16)) { step = next } }
+        else { withAnimation(.easeInOut(duration: 0.14)) { step = next } }
         if next == .rollWheel { startListening() }
+        Task { @MainActor in titleFocused = true }
     }
 
     private func startListening() {
@@ -324,13 +333,16 @@ struct CalibrationWindowView: View {
 
     private func goBack() {
         if step == .rollWheel || step == .tryZoom { controller.cancelCalibration() }
-        if let previous = Step(rawValue: step.rawValue - 1) {
-            advance(to: previous)
+        switch step {
+        case .tryZoom: transition(.rollWheel)
+        case .rollWheel:
+            checkpoint.nativeZoomAcknowledged = false; _ = persist(); transition(.nativeZoom)
+        default:
+            resumeWaitingForDevice = false; transition(.chooseMouse)
         }
     }
 
-    private func close() {
-        controller.cancelCalibration()
-        dismiss()
+    private func cancelAndClose() {
+        controller.cancelCalibration(); resumeStore.clear(); onClose()
     }
 }

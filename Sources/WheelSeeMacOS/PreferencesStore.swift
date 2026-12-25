@@ -55,3 +55,32 @@ public final class PreferencesStore: Sendable {
         }
     }
 }
+
+/// Separate atomic checkpoint. A pending setup is not an authorization or a
+/// replacement for the existing completed calibration profile.
+public final class SetupResumeStore: Sendable {
+    public let fileURL: URL
+
+    public init(fileURL: URL? = nil) {
+        self.fileURL = fileURL ?? PreferencesStore().fileURL.deletingLastPathComponent()
+            .appendingPathComponent("setup-resume.json")
+    }
+
+    public func load() -> SetupCheckpoint? {
+        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+        return try? JSONDecoder().decode(SetupCheckpoint.self, from: data)
+    }
+
+    @discardableResult
+    public func save(_ checkpoint: SetupCheckpoint) -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(checkpoint).write(to: fileURL, options: .atomic)
+            return true
+        } catch { return false }
+    }
+
+    public func clear() {
+        try? FileManager.default.removeItem(at: fileURL)
+    }
+}

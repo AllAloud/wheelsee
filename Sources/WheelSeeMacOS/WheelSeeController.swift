@@ -446,9 +446,9 @@ public final class WheelSeeController: ObservableObject {
         }
         calibrationProgress.isCapturing = false
         if calibrationProgress.attributionReady {
-            calibrationProgress.statusMessage = "Listening stopped. Attribution ready — complete Step 3 to confirm native zoom."
+            calibrationProgress.statusMessage = "Wheel detected. Confirm that native screen zoom works."
         } else {
-            calibrationProgress.statusMessage = "Listening stopped before attribution matched. Click Start Listen-Only Capture to try again."
+            calibrationProgress.statusMessage = "Wheel not yet verified. Try again."
         }
         syncPublishedState()
     }

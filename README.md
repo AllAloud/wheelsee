@@ -77,7 +77,7 @@ Check **About This Mac** if unsure. Verify the ZIP against the published SHA-256
 2. In Logi Options+ (if installed), leave the thumbwheel assigned to **Horizontal scroll**.
 3. Open WheelSee from Applications or your local build and find its menu-bar icon.
 4. Grant **Accessibility** permission, plus **Input Monitoring** only if required by the selected input mode.
-5. Select your mouse and follow the short calibration. Verify zoom in both directions before enabling it.
+5. Select your mouse and follow the short calibration. Already granted permissions are skipped; after a permission-triggered quit and reopen, setup resumes automatically. Verify actual screen zoom before enabling it.
 6. Turn the thumbwheel to adjust system magnification. Pause or quit WheelSee to restore normal horizontal scrolling.
 
 You can adjust direction and sensitivity in the menu bar. If the mouse or native Zoom settings change, pause and recalibrate. WheelSee is designed to pass through input when attribution or the native route cannot be verified. A system update or driver change may require requalification.
@@ -95,6 +95,8 @@ open build/WheelSee.app
 ```
 
 Local builds are ad-hoc signed by default. After rebuilding, macOS may require you to remove and re-add the app in **Privacy & Security → Accessibility** (and **Input Monitoring** when using Logi Options+). No paid Apple Developer account is required. Optional Developer ID signing and Apple notarization remain supported via `CODESIGN_IDENTITY` and `NOTARY_PROFILE` in `scripts/package-app.sh`.
+
+**Options+ and macOS Accessibility Zoom:** On one owner-tested MX Master 4 configuration, Logitech Options+ directed ordinary vertical scrolling to the wrong pane while screen magnification was active, even with WheelSee quit. Disabling Logitech Smooth Scrolling reduced but did not eliminate it; temporarily stopping the Logitech agent restored correct targeting. This is an external compatibility observation, not a requirement to disable Options+ or an assertion about every setup. WheelSee does not remap ordinary vertical scrolling.
 
 ## How it works
 

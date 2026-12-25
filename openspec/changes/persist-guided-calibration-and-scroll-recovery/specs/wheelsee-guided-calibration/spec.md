@@ -37,3 +37,20 @@ WheelSee SHALL protect vertical, mixed-axis, trackpad and ambiguous input and av
 - **WHEN** a selected mouse or driver returns
 - **THEN** WheelSee SHALL use bounded recovery and prioritized fresh read-only discovery
 - **AND** no stale driver PID or unidentified device SHALL be trusted
+
+### Requirement: Permission-aware resumable setup
+
+WheelSee SHALL skip already granted permission steps and automatically progress when a missing grant is observed.
+
+#### Scenario: macOS requests application restart
+- **WHEN** the user requests a missing permission and macOS quits and reopens WheelSee
+- **THEN** WheelSee SHALL restore its guided setup window and navigate to the earliest outstanding step based on live permissions and a freshly matched device
+- **AND** unfinished wheel capture and visual zoom confirmation SHALL NOT be treated as completed
+
+#### Scenario: Wizard is closed deliberately
+- **WHEN** the user cancels or closes the setup window
+- **THEN** WheelSee SHALL clear pending navigation intent and preserve any prior safe calibration
+
+#### Scenario: Compact app identity
+- **WHEN** setup is displayed or the app bundle icon is rendered at Finder sizes
+- **THEN** the setup SHALL use a compact resizable window with accessible controls and the icon SHALL retain genuinely transparent rounded corners at each supported resolution
