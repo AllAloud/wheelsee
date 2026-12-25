@@ -1,11 +1,11 @@
 # WheelSee identity
 
-The original WheelSee mark combines an eye and a scroll-wheel pupil, representing native screen magnification controlled by a thumbwheel. Mint accents contrast against deep navy, and the silhouette is designed to remain legible at small icon sizes. The SVG is editable. The PNG and macOS ICNS are derived from it. The icon files are licensed under the repository MIT license.
+The original WheelSee mark combines an eye and a scroll-wheel pupil, representing native screen magnification controlled by a thumbwheel. Mint accents contrast against deep navy, and the silhouette is designed to remain legible at small icon sizes. The SVG is editable. The documentation PNG and dedicated macOS app mark use the same original design. The icon files are licensed under the repository MIT license.
 
 - `wheelsee-mark.svg`: source vector art
 - `wheelsee-mark.png`: 1024 × 1024 transparent PNG for GitHub and documentation
 - `WheelSeeAppIcon.svg` / `WheelSeeAppIcon.png`: dedicated transparent-corner, shadow-free app icon; the stronger eye remains legible at Finder sizes.
-- `WheelSee.icns`: eleven RGBA resolutions including native 16px (1x); generated from the app-icon PNG using `python3 scripts/generate-app-icon.py` (maintainer-only Pillow tool, no runtime dependency). The PNG is rasterized from the SVG.
+- `WheelSee.icns`: generated at packaging time from the transparent PNG by Apple's native `iconutil`; each standard 1x/2x representation is decoded and checked for transparent corners. This avoids hand-encoded ICNS compatibility problems in Finder. The PNG is rasterized from the SVG.
 
 ## Menu-bar artwork
 

@@ -51,7 +51,8 @@ cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$RESOURCES_DIR/THIRD_PARTY_NOTICES.md"
 printf 'APPL????' > "$CONTENTS/PkgInfo"
 /usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString $RELEASE_VERSION" "$CONTENTS/Info.plist"
 /usr/libexec/PlistBuddy -c "Set CFBundleVersion $BUILD_NUMBER" "$CONTENTS/Info.plist"
-for artwork in WheelSee.icns WheelSeeMenuBarIdle.png WheelSeeMenuBarActive.png WheelSeeMenuBarAttention.png; do
+"$ROOT_DIR/scripts/build-app-icon.sh" "$RESOURCES_DIR/WheelSee.icns"
+for artwork in WheelSeeMenuBarIdle.png WheelSeeMenuBarActive.png WheelSeeMenuBarAttention.png; do
     if [[ ! -s "$ROOT_DIR/assets/$artwork" ]]; then
         echo "ERROR: Missing required icon artwork: $artwork" >&2
         exit 1

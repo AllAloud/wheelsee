@@ -77,7 +77,7 @@ jobs:
       - name: Verify provenance and package
         run: |
           ./scripts/verify-repo.sh --no-openspec
-          test -s assets/WheelSee.icns
+          test -s assets/WheelSeeAppIcon.png
           ./scripts/package-app.sh
       - name: Verify final ZIP and write checksum
         shell: bash
@@ -90,7 +90,9 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$app"
           test "$(lipo -archs "$app/Contents/MacOS/WheelSee")" = "$EXPECTED_ARCH"
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$WHEELSEE_VERSION"
-          for artwork in WheelSee.icns WheelSeeMenuBarIdle.png WheelSeeMenuBarActive.png WheelSeeMenuBarAttention.png; do
+          test -s "$app/Contents/Resources/WheelSee.icns"
+          cmp build/WheelSee.app/Contents/Resources/WheelSee.icns "$app/Contents/Resources/WheelSee.icns"
+          for artwork in WheelSeeMenuBarIdle.png WheelSeeMenuBarActive.png WheelSeeMenuBarAttention.png; do
             test -s "$app/Contents/Resources/$artwork"
             cmp "assets/$artwork" "$app/Contents/Resources/$artwork"
           done
