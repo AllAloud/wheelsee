@@ -400,7 +400,31 @@ public final class ScrollEventTap: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
+        // Belt-and-braces protection at the OS boundary: even if an adapter or
+        // injected classifier misbehaves, never transform a mixed/vertical event.
+        guard !snapshot.hasNonZeroVerticalOrTertiaryAxis else {
+            return Unmanaged.passUnretained(event)
+        }
+
         let decision = classifyHandler(snapshot)
+
+        // A positively attributed Options+ scroll can carry a native scroll
+        // gesture phase. Preserve its phase metadata for the downstream event
+        // stream, but zero the selected horizontal displacement rather than
+        // swallowing a begin/change/end envelope. Ordinary phaseless wheel
+        // events may still be consumed; unrelated events are untouched.
+        let shouldPreservePhase = snapshot.scrollPhase != 0
+        var neutralPhaseEvent: CGEvent?
+        switch decision {
+        case .passThrough: break
+        case .absorbSubUnitCarry, .emitNativeZoom:
+            if shouldPreservePhase {
+                guard let copy = Self.neutralizedHorizontalPhaseEvent(event, snapshot: snapshot) else {
+                    return Unmanaged.passUnretained(event)
+                }
+                neutralPhaseEvent = copy
+            }
+        }
 
         // Atomically serialize the final generation-owned side effect (emit or absorb) with
         // stop()/cancelGeneration() under `lock`: either the event is emitted AND consumed
@@ -414,7 +438,7 @@ public final class ScrollEventTap: @unchecked Sendable {
 
         case .absorbSubUnitCarry:
             let stillActive = lock.withLock { state == .running(eventGeneration) }
-            result = stillActive ? nil : Unmanaged.passUnretained(event)
+            result = stillActive ? neutralPhaseEvent.map { Unmanaged.passRetained($0) } : Unmanaged.passUnretained(event)
 
         case .emitNativeZoom(let delta):
             let outcome: NativeZoomEmitResult? = lock.withLock {
@@ -425,7 +449,7 @@ public final class ScrollEventTap: @unchecked Sendable {
             }
             if let outcome {
                 if outcome.succeeded {
-                    result = nil
+                    result = neutralPhaseEvent.map { Unmanaged.passRetained($0) }
                 } else {
                     emitFailureReason = outcome.reason ?? "Native zoom emit failed"
                     result = Unmanaged.passUnretained(event)
@@ -443,6 +467,31 @@ public final class ScrollEventTap: @unchecked Sendable {
         let elapsed = DispatchTime.now().uptimeNanoseconds &- startNs
         lock.withLock { histogram.record(durationNs: elapsed) }
         return result
+    }
+
+    /// Create a zero-displacement copy while retaining original scroll phase,
+    /// sender, source and timing metadata. Only the verified wheel axis is
+    /// neutralized. The original event is never mutated.
+    internal static func neutralizedHorizontalPhaseEvent(
+        _ event: CGEvent, snapshot: ScrollEventSnapshot
+    ) -> CGEvent? {
+        guard snapshot.senderID == 0,
+              snapshot.isContinuous,
+              [1, 2, 4].contains(snapshot.scrollPhase),
+              snapshot.momentumPhase == 0,
+              !snapshot.modifiers.hasBlockingModifier,
+              !snapshot.hasNonZeroVerticalOrTertiaryAxis,
+              snapshot.hasNonZeroHorizontalAxis,
+              let copy = event.copy() else { return nil }
+        copy.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: 0)
+        copy.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: 0)
+        copy.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: 0)
+        let verified = snapshotEvent(copy, timestampNs: snapshot.timestampNs)
+        guard !verified.hasNonZeroHorizontalAxis,
+              !verified.hasNonZeroVerticalOrTertiaryAxis,
+              verified.scrollPhase == snapshot.scrollPhase,
+              verified.momentumPhase == snapshot.momentumPhase else { return nil }
+        return copy
     }
 
     public static func snapshotEvent(_ event: CGEvent, timestampNs: UInt64) -> ScrollEventSnapshot {

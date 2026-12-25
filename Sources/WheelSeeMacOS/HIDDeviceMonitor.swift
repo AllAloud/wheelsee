@@ -132,9 +132,10 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
         let (session, fallback): (MonitorSession?, [DeviceFingerprint]) = lock.withLock {
             (activeSession, cachedFallbackDevices)
         }
-        if let session {
-            let live = session.currentDevices()
-            if !live.isEmpty { return live }
+        if let session, session.isLive {
+            // The empty live set is meaningful after removal. Never resurrect a
+            // stale fallback fingerprint and accidentally re-arm a disconnected mouse.
+            return session.currentDevices()
         }
         return fallback
     }

@@ -261,6 +261,12 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         }
     }
 
+    /// Roll back a cancelled attended wizard without reauthorizing stale runtime IDs.
+    public mutating func restoreCalibrationPreferences(_ saved: WheelSeePreferences) {
+        preferences = saved
+        invalidate(reason: .driverOrTopologyChanged)
+    }
+
     public mutating func updatePermissions(_ updated: PermissionSnapshot) {
         let hadAuth = permissions.isAuthorizedForActiveTap
         permissions = updated
@@ -273,7 +279,12 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
 
     public mutating func registerDevice(_ device: DeviceFingerprint) {
         connectedDevices[device.registryEntryID] = device
-        recomputeOperationalState()
+        if let cal = calibration, cal.registryEntryID == device.registryEntryID,
+           (cal.senderRegistryIDs != device.senderRegistryIDs || device.isBuiltInOrTrackpad) {
+            invalidate(reason: .driverOrTopologyChanged)
+        } else {
+            recomputeOperationalState()
+        }
     }
 
     public mutating func unregisterDevice(registryEntryID: UInt64) {
@@ -295,14 +306,8 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         calibration = newCalibration
         preferences.selectedDeviceKey = newCalibration.localSelectionKey
         preferences.selectedDeviceDisplayName = newCalibration.displayName
-        let eligibleForAutoRebind = newCalibration.nativeZoomVerified
-            && (newCalibration.attributionMode == .directSenderID
-                || (newCalibration.attributionMode == .hidppThumbWheelCorrelation
-                    && newCalibration.hidppDeviceIndex != nil
-                    && newCalibration.hidppFeatureIndex != nil))
-        if eligibleForAutoRebind {
-            preferences.autoRebindCalibration = newCalibration
-        }
+        preferences.autoRebindCalibration = newCalibration.supportsAutomaticRebind
+            ? newCalibration.persistedProfile() : nil
         normalizer.reset()
         hidBuffer.clear()
         hidppTracker.clear()
@@ -350,7 +355,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             }
             resolvedDriverPID = pid
         case .boundedHIDCorrelation:
-            return false
+            guard permissions.inputMonitoringGranted else { return false }
         }
 
         let candidates = connectedDevices.values.filter { dev in
@@ -368,7 +373,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         if candidates.count == 1 {
             matched = candidates[0]
         } else {
-            if saved.attributionMode == .hidppThumbWheelCorrelation {
+            if saved.attributionMode != .directSenderID {
                 return false
             }
             guard saved.locationID != 0 else {
@@ -487,6 +492,9 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
     public mutating func handleTapDisabled(at timestampNs: UInt64) -> Bool {
         normalizer.reset()
         hidBuffer.clear()
+        hidppTracker.clear()
+        lastDirectHorizontalEmitNs = 0
+        lastSyntheticHorizontalEmitNs = 0
         guard permissions.isAuthorizedForActiveTap else {
             invalidate(reason: .permissionRevoked)
             return false
@@ -503,6 +511,40 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
     }
 
     public mutating func recordHIDPPThumbWheelSample(_ sample: HIDPPThumbWheelSample) {
+        // Feature indexes are session-specific. The observer only emits a
+        // dynamically resolved 0x2150 sample; never switch the calibrated slot.
+        if let cal = calibration,
+           cal.attributionMode == .hidppThumbWheelCorrelation,
+           cal.registryEntryID == sample.registryEntryID,
+           cal.hidppDeviceIndex == sample.deviceIndex,
+           cal.hidppFeatureIndex != sample.featureIndex,
+           connectedDevices.values.filter({
+               !$0.isBuiltInOrTrackpad && $0.vendorID == cal.vendorID && $0.productID == cal.productID
+           }).count == 1 {
+            let refreshed = SelectedDeviceCalibration(
+                registryEntryID: cal.registryEntryID,
+                senderRegistryIDs: cal.senderRegistryIDs,
+                localSelectionKey: cal.localSelectionKey,
+                vendorID: cal.vendorID,
+                productID: cal.productID,
+                locationID: cal.locationID,
+                displayName: cal.displayName,
+                transport: cal.transport,
+                attributionMode: cal.attributionMode,
+                hidToEventSign: cal.hidToEventSign,
+                hidppDeviceIndex: cal.hidppDeviceIndex,
+                hidppFeatureIndex: sample.featureIndex,
+                verifiedDriverPID: cal.verifiedDriverPID,
+                nativeZoomVerified: cal.nativeZoomVerified,
+                calibratedAtUptimeNs: cal.calibratedAtUptimeNs,
+                postDestination: cal.postDestination,
+                osVersionString: cal.osVersionString
+            )
+            calibration = refreshed
+            preferences.autoRebindCalibration = refreshed.persistedProfile()
+            hidppTracker.invalidateSlot(registryEntryID: sample.registryEntryID, deviceIndex: sample.deviceIndex)
+            normalizer.reset()
+        }
         hidppTracker.record(sample)
     }
 
@@ -613,6 +655,14 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             }
 
         case .boundedHIDCorrelation:
+            guard connectedDevices.values.reduce(into: 0, { count, device in
+                if !device.isBuiltInOrTrackpad && device.vendorID == cal.vendorID && device.productID == cal.productID {
+                    count += 1
+                }
+            }) == 1 else {
+                counters.passedThrough &+= 1
+                return .passThrough(.duplicateReceiverAmbiguous)
+            }
             if snapshot.senderID != 0 {
                 // If an event DOES carry a positive senderID, it MUST match our selected device.
                 guard cal.matchesSenderID(snapshot.senderID) else {

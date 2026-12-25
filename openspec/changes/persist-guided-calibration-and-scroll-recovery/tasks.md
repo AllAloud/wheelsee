@@ -1,0 +1,7 @@
+- [x] Identify confirmed calibration persistence defect in PreferencesStore.load; preserve stable profile and user enable intent.
+- [ ] Qualify saved-profile migration, corrupt/missing settings, disabled intent, reconnect, duplicates and route/OS changes with deterministic tests.
+- [ ] Implement accessible staged setup, cancellation rollback, actual readiness, explicit visual confirmation and saved-success behavior; test app packaging and workflow.
+- [ ] Qualify bounded recovery, fresh HID++ feature mapping, safe driver mismatch handling, and stale callback rejection.
+- [ ] Qualify non-suppression policy and preservation of positively attributed phase envelope; prove unchanged unrelated events and fail-open error path.
+- [ ] Run strict OpenSpec validation, macOS Intel and ARM CI and packaging; inspect results.
+- [ ] Attended MX Master 4 Options+ reboot/relaunch, vertical freeze, recovery after other input, and safe disable A/B checks. Keep release HOLD until verified. No other device required for owner qualification.

@@ -54,20 +54,20 @@ struct MenuBarContentView: View {
                     .fill(statusColor)
                     .frame(width: 10, height: 10)
                     .accessibilityHidden(true)
-                Text("WheelSee — \(controller.operationalState.statusTitle)")
+                Text("WheelSee — \(controller.statusTitleForUI)")
                     .font(.headline)
                 Spacer()
                 Text("v\(WheelSeeConstants.marketingVersion)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            Text(controller.operationalState.statusDescription)
+            Text(controller.statusDescriptionForUI)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("WheelSee status: \(controller.operationalState.statusTitle). \(controller.operationalState.statusDescription)")
+        .accessibilityLabel("WheelSee status: \(controller.statusTitleForUI). \(controller.statusDescriptionForUI)")
     }
 
     private var primaryControls: some View {
@@ -86,7 +86,7 @@ struct MenuBarContentView: View {
                     : "Turns native thumbwheel zoom on or off."
             )
 
-            if controller.operationalState.isActive {
+            if controller.preferences.isEnabled {
                 Button(role: .destructive) {
                     controller.disableImmediately()
                 } label: {
@@ -159,16 +159,17 @@ struct MenuBarContentView: View {
                     .accessibilityLabel("Clear calibration")
                     .accessibilityHint("Clears the current mouse calibration and returns WheelSee to pass-through mode.")
                 }
+            } else if let saved = controller.preferences.autoRebindCalibration {
+                Text("Calibration saved for \(saved.displayName). Waiting for safe reconnection.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             } else {
-                Text("Not calibrated for this session. All scrolling passes through unchanged.")
+                Text("One-time setup needed. Normal scrolling passes through.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
 
             Button {
-                if let dev = selectedDevice {
-                    controller.selectDevice(dev)
-                }
                 NSApp.setActivationPolicy(.regular)
                 if #available(macOS 14.0, *) {
                     NSApplication.shared.activate()
@@ -183,11 +184,10 @@ struct MenuBarContentView: View {
                     }
                 }
             } label: {
-                Label("Calibrate Selected Mouse…", systemImage: "scope")
+                Label(controller.preferences.autoRebindCalibration == nil ? "Set Up WheelSee…" : "Recalibrate…", systemImage: "scope")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(eligibleMice.isEmpty)
             .accessibilityHint("Opens the attended calibration window to verify your thumbwheel and native zoom.")
         }
     }
@@ -265,6 +265,12 @@ struct MenuBarContentView: View {
                     }
                 }
                 .font(.caption2)
+
+                if let reason = controller.lastHorizontalPassThroughReason {
+                    Text("Last wheel pass-through: \(reason.rawValue)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
 
                 Text(String(
                     format: "Seen: %llu | Zoomed: %llu | Passed: %llu\nCallback p50/p95/p99: %.3f/%.3f/%.3f ms (n=%llu)",

@@ -61,7 +61,25 @@ public final class NativeZoomAdapter: @unchecked Sendable {
 
     public init(postLocation: NativeZoomPostLocation = .session) {
         self.postLocation = postLocation
-        self.eventSource = CGEventSource(stateID: .privateState)
+        let source = CGEventSource(stateID: .privateState)
+        // Never suppress physical input when posting a WheelSee-generated event.
+        // Settings apply only to this private source, not global mouse or keyboard state.
+        if let source {
+            source.localEventsSuppressionInterval = 0
+            let allLocalEvents: CGEventFilterMask = [.permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents]
+            source.setLocalEventsFilterDuringSuppressionState(allLocalEvents, state: .eventSuppressionStateSuppressionInterval)
+            source.setLocalEventsFilterDuringSuppressionState(allLocalEvents, state: .eventSuppressionStateRemoteMouseDrag)
+        }
+        self.eventSource = source
+    }
+
+    internal var permitsLocalInputForTesting: Bool {
+        guard let eventSource, eventSource.localEventsSuppressionInterval == 0 else { return false }
+        let all: CGEventFilterMask = [.permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents]
+        for state in [CGEventSuppressionState.eventSuppressionStateSuppressionInterval, .eventSuppressionStateRemoteMouseDrag] {
+            if !eventSource.getLocalEventsFilterDuringSuppressionState(state).isSuperset(of: all) { return false }
+        }
+        return true
     }
 
     /// Side-effect-free check that creating and stamping field 55 = 28 succeeds in memory.
@@ -93,6 +111,9 @@ public final class NativeZoomAdapter: @unchecked Sendable {
     /// handoff ONLY — macOS offers no OS-level confirmation that Accessibility Zoom delivered
     /// the event or changed screen magnification.
     public func emit(delta: NormalizedZoomDelta) -> NativeZoomEmitResult {
+        guard eventSource != nil else {
+            return NativeZoomEmitResult(succeeded: false, constructStatus: -1, reason: "Private event source unavailable")
+        }
         let (maybeEvent, status) = constructEvent(for: delta)
         guard let event = maybeEvent, status == WSZoomConstructOK else {
             return NativeZoomEmitResult(

@@ -11,6 +11,7 @@ public struct CalibrationProgress: Sendable, Equatable {
     public var directSenderMatches: Int = 0
     public var hidCorrelatedMatches: Int = 0
     public var ambiguousEvents: Int = 0
+    public var attributionReady: Bool = false
     public var nativeZoomTestSent: Bool = false
     public var nativeZoomUserConfirmed: Bool = false
     public var statusMessage: String = "Select a mouse and roll its horizontal thumbwheel."
@@ -22,6 +23,9 @@ private struct EngineStateBundle {
     var engine: ZoomClassifierEngine
     var calibrationAccumulator: CalibrationAccumulator?
     var recentHIDPPSamples: [HIDPPThumbWheelSample] = []
+    var calibrationGeneration: UInt64 = 0
+    var lastRecoverySignalNs: UInt64 = 0
+    var lastHorizontalPassThroughReason: PassThroughReason?
 }
 
 /// Main-actor coordinator binding the pure `ZoomClassifierEngine` to the macOS adapters,
@@ -34,11 +38,30 @@ public final class WheelSeeController: ObservableObject {
     @Published public private(set) var connectedDevices: [DeviceFingerprint] = []
     @Published public private(set) var activeCalibration: SelectedDeviceCalibration?
     @Published public private(set) var counters: ClassificationCounters = ClassificationCounters()
+    @Published public private(set) var lastHorizontalPassThroughReason: PassThroughReason?
     @Published public private(set) var latencySummary: LatencyHistogram.Summary = LatencyHistogram().summary()
     @Published public private(set) var calibrationProgress = CalibrationProgress()
     @Published public private(set) var lastLoginItemError: String?
     @Published public private(set) var spiSelfCheckPassed: Bool
     @Published public private(set) var senderBridgeAvailable: Bool
+
+    public var statusTitleForUI: String {
+        if operationalState == .awaitingCalibration, preferences.autoRebindCalibration != nil {
+            return "Waiting for Mouse"
+        }
+        return operationalState.statusTitle
+    }
+
+    public var statusDescriptionForUI: String {
+        if let saved = preferences.autoRebindCalibration,
+           let version = saved.osVersionString, version != NativeZoomAdapter.currentOSVersionString {
+            return "macOS changed. Verify screen zoom once more before enabling."
+        }
+        if operationalState == .awaitingCalibration, let saved = preferences.autoRebindCalibration {
+            return "Calibration saved for \(saved.displayName). Reconnecting safely; normal scrolling is unaffected."
+        }
+        return operationalState.statusDescription
+    }
 
     private let engineStorage: LockedBox<EngineStateBundle>
     private let preferencesStore: PreferencesStore
@@ -48,6 +71,8 @@ public final class WheelSeeController: ObservableObject {
     private var scrollTap: ScrollEventTap?
     private var permissionTimer: Timer?
     private var wakeRecoveryTask: Task<Void, Never>?
+    private var preferencesBeforeCalibration: WheelSeePreferences?
+    private var recoveryTask: Task<Void, Never>?
 
     public init(
         preferencesStore: PreferencesStore = PreferencesStore(),
@@ -63,7 +88,7 @@ public final class WheelSeeController: ObservableObject {
         var initialPrefs = loaded
         let savedCal = loaded.autoRebindCalibration
         let savedMode = savedCal?.attributionMode
-        let modeAllowed = savedMode == .directSenderID || savedMode == .hidppThumbWheelCorrelation
+        let modeAllowed = savedCal?.supportsAutomaticRebind == true
         let routeMatches = savedCal?.postDestination == effectiveLocation.destination
         let osMatches = savedCal?.osVersionString == nil
             || savedCal?.osVersionString == NativeZoomAdapter.currentOSVersionString
@@ -109,8 +134,8 @@ public final class WheelSeeController: ObservableObject {
                         bundle.engine.recordRawHIDSample(sample)
                     }
                 },
-                onHIDPPSample: { sample in
-                    storage.withLock { bundle in
+                onHIDPPSample: { [weak self] sample in
+                    let shouldRecover = storage.withLock { bundle -> Bool in
                         bundle.engine.recordHIDPPThumbWheelSample(sample)
                         if bundle.calibrationAccumulator != nil {
                             if bundle.recentHIDPPSamples.count >= 32 {
@@ -118,6 +143,20 @@ public final class WheelSeeController: ObservableObject {
                             }
                             bundle.recentHIDPPSamples.append(sample)
                         }
+                        guard bundle.calibrationAccumulator == nil,
+                              bundle.engine.preferences.isEnabled,
+                              bundle.engine.calibration == nil,
+                              !bundle.engine.isSuspended,
+                              let saved = bundle.engine.preferences.autoRebindCalibration,
+                              saved.attributionMode == .hidppThumbWheelCorrelation,
+                              saved.hidppDeviceIndex == sample.deviceIndex,
+                              sample.timestampNs >= bundle.lastRecoverySignalNs,
+                              sample.timestampNs - bundle.lastRecoverySignalNs >= 500_000_000 else { return false }
+                        bundle.lastRecoverySignalNs = sample.timestampNs
+                        return true
+                    }
+                    if shouldRecover {
+                        Task { @MainActor [weak self] in self?.attemptSafeRecoveryIfEligible() }
                     }
                 },
                 onHIDPPSlotLinkChanged: { regID, slot, _ in
@@ -144,12 +183,27 @@ public final class WheelSeeController: ObservableObject {
             timer.tolerance = 1.0
             permissionTimer = timer
         }
+        scheduleRecoveryIfNeeded()
     }
 
     public func stopAllAndQuit() {
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
-        disableImmediately()
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        if let previous = preferencesBeforeCalibration {
+            preferencesBeforeCalibration = nil
+            engineStorage.withLock { bundle in
+                bundle.calibrationAccumulator = nil
+                bundle.engine.restoreCalibrationPreferences(previous)
+            }
+            syncPublishedState()
+        }
+        // Quit ends all live interception immediately, but keeps the user's saved
+        // enabled/disabled choice so Launch at Login can resume after restart.
+        scrollTap?.stop()
+        scrollTap = nil
+        preferencesStore.save(preferences)
         permissionTimer?.invalidate()
         permissionTimer = nil
         lifecycleMonitor.stop()
@@ -161,11 +215,19 @@ public final class WheelSeeController: ObservableObject {
     /// Immediate fail-open disable path: tears down event tap, resets transient state,
     /// and restores normal horizontal scrolling without changing OS or driver preferences.
     public func disableImmediately() {
+        if let previous = preferencesBeforeCalibration {
+            engineStorage.withLock { $0.engine.restoreCalibrationPreferences(previous) }
+        }
+        preferencesBeforeCalibration = nil
+        calibrationProgress = CalibrationProgress()
+        recoveryTask?.cancel()
+        recoveryTask = nil
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
         scrollTap?.stop()
         scrollTap = nil
         engineStorage.withLock { bundle in
+            bundle.calibrationGeneration &+= 1
             bundle.calibrationAccumulator = nil
             bundle.engine.invalidate(reason: .userDisabled)
         }
@@ -191,9 +253,14 @@ public final class WheelSeeController: ObservableObject {
 
         var updated = preferences
         updated.isEnabled = true
-        let verifiedDriverPID = Self.resolveUniqueVerifiedOptionsPlusAgentPID()
+        let mode = updated.autoRebindCalibration?.attributionMode ?? activeCalibration?.attributionMode
+        let verifiedDriverPID = mode == .hidppThumbWheelCorrelation ? Self.resolveUniqueVerifiedOptionsPlusAgentPID() : nil
+        let livePermissions = PermissionService.currentSnapshot(
+            inputMonitoringRequired: mode == .boundedHIDCorrelation || mode == .hidppThumbWheelCorrelation
+        )
         engineStorage.withLock { bundle in
             bundle.engine.updatePreferences(updated)
+            bundle.engine.updatePermissions(livePermissions)
             _ = bundle.engine.tryAutoRebind(
                 nowUptimeNs: DispatchTime.now().uptimeNanoseconds,
                 currentOSVersion: NativeZoomAdapter.currentOSVersionString,
@@ -209,6 +276,7 @@ public final class WheelSeeController: ObservableObject {
             scrollTap = nil
         }
         preferencesStore.save(preferences)
+        scheduleRecoveryIfNeeded()
     }
 
     public func setDirection(_ direction: ZoomDirection) {
@@ -218,7 +286,7 @@ public final class WheelSeeController: ObservableObject {
             bundle.engine.updatePreferences(updated)
         }
         syncPublishedState()
-        preferencesStore.save(preferences)
+        if preferencesBeforeCalibration == nil { preferencesStore.save(preferences) }
     }
 
     public func setSensitivity(_ sensitivity: Double) {
@@ -228,7 +296,7 @@ public final class WheelSeeController: ObservableObject {
             bundle.engine.updatePreferences(updated)
         }
         syncPublishedState()
-        preferencesStore.save(preferences)
+        if preferencesBeforeCalibration == nil { preferencesStore.save(preferences) }
     }
 
     public func setPostDestination(_ destination: ZoomPostDestination) {
@@ -252,10 +320,13 @@ public final class WheelSeeController: ObservableObject {
         calibrationProgress.nativeZoomTestSent = false
         calibrationProgress.nativeZoomUserConfirmed = false
         syncPublishedState()
-        preferencesStore.save(preferences)
+        if preferencesBeforeCalibration == nil { preferencesStore.save(preferences) }
     }
 
     public func resetCalibration() {
+        preferencesBeforeCalibration = nil
+        recoveryTask?.cancel()
+        recoveryTask = nil
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
         scrollTap?.stop()
@@ -289,6 +360,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     public func selectDevice(_ device: DeviceFingerprint) {
+        if preferences.selectedDeviceKey == device.localSelectionKey { return }
         var updated = preferences
         updated.selectedDeviceKey = device.localSelectionKey
         updated.selectedDeviceDisplayName = device.displayName
@@ -319,16 +391,17 @@ public final class WheelSeeController: ObservableObject {
 
         // Resolve the latest live DeviceFingerprint so reconnected devices (which get
         // fresh IORegistry entry & sender IDs) are never calibrated with stale IDs.
-        let liveDevice = connectedDevices.first(where: { $0.registryEntryID == device.registryEntryID })
-            ?? connectedDevices.first(where: { $0.localSelectionKey == device.localSelectionKey })
-            ?? connectedDevices.first(where: {
-                $0.vendorID == device.vendorID
-                    && $0.productID == device.productID
-                    && $0.transport == device.transport
-                    && !$0.isBuiltInOrTrackpad
-            })
-            ?? device
-
+        let exact = connectedDevices.filter { $0.registryEntryID == device.registryEntryID && !$0.isBuiltInOrTrackpad }
+        let matching = connectedDevices.filter { $0.localSelectionKey == device.localSelectionKey && !$0.isBuiltInOrTrackpad }
+        guard let liveDevice = exact.count == 1 ? exact.first : (matching.count == 1 ? matching.first : nil) else {
+            calibrationProgress.statusMessage = "Mouse is not uniquely connected. Reconnect it and try again."
+            return
+        }
+        if preferencesBeforeCalibration == nil {
+            preferencesBeforeCalibration = preferences
+        }
+        recoveryTask?.cancel()
+        recoveryTask = nil
         // Disable active interception during calibration so normal input is never disrupted.
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
@@ -346,6 +419,7 @@ public final class WheelSeeController: ObservableObject {
             var prefs = bundle.engine.preferences
             prefs.isEnabled = false
             bundle.engine.updatePreferences(prefs)
+            bundle.calibrationGeneration &+= 1
             bundle.recentHIDPPSamples.removeAll(keepingCapacity: true)
             bundle.calibrationAccumulator = CalibrationAccumulator(
                 targetDevice: liveDevice,
@@ -371,8 +445,7 @@ public final class WheelSeeController: ObservableObject {
             scrollTap = nil
         }
         calibrationProgress.isCapturing = false
-        if calibrationProgress.directSenderMatches >= 2
-            || (calibrationProgress.hidCorrelatedMatches >= 2 && calibrationProgress.ambiguousEvents == 0) {
+        if calibrationProgress.attributionReady {
             calibrationProgress.statusMessage = "Listening stopped. Attribution ready — complete Step 3 to confirm native zoom."
         } else {
             calibrationProgress.statusMessage = "Listening stopped before attribution matched. Click Start Listen-Only Capture to try again."
@@ -381,34 +454,48 @@ public final class WheelSeeController: ObservableObject {
     }
 
     public func cancelCalibration() {
+        guard preferencesBeforeCalibration != nil || calibrationProgress.isCapturing else { return }
+        let previous = preferencesBeforeCalibration
+        preferencesBeforeCalibration = nil
+        scrollTap?.stop()
+        scrollTap = nil
         engineStorage.withLock { bundle in
+            bundle.calibrationGeneration &+= 1
             bundle.calibrationAccumulator = nil
+            bundle.recentHIDPPSamples.removeAll(keepingCapacity: true)
+            if let previous {
+                bundle.engine.restoreCalibrationPreferences(previous)
+            }
         }
-        if !operationalState.isActive {
-            scrollTap?.stop()
-            scrollTap = nil
+        if let previous {
+            zoomAdapter = NativeZoomAdapter(postLocation: NativeZoomPostLocation(destination: previous.postDestination))
         }
-        calibrationProgress.isCapturing = false
+        calibrationProgress = CalibrationProgress()
         calibrationProgress.statusMessage = "Calibration cancelled."
         syncPublishedState()
+        if previous != nil { refreshPermissions() }
+        scheduleRecoveryIfNeeded()
     }
 
     /// Sends a single bounded, modest native Zoom pulse (+2 pixels) during attended
     /// calibration so the user can visually confirm real macOS screen magnification.
     public func runAttendedZoomPulseTest(direction: Int32 = 2) {
+        guard calibrationProgress.attributionReady, preferencesBeforeCalibration != nil else { return }
+        guard direction > 0 || calibrationProgress.nativeZoomTestSent else { return }
         guard spiSelfCheckPassed else {
             calibrationProgress.statusMessage = "Native zoom SPI self-check failed; route unavailable."
             return
         }
+        let safeDirection = max(-20, min(20, direction))
         let delta = NormalizedZoomDelta(
             isContinuous: true,
-            primaryDelta: direction,
-            fixedPtDelta: Double(direction)
+            primaryDelta: safeDirection,
+            fixedPtDelta: Double(safeDirection)
         )
         let outcome = zoomAdapter.emit(delta: delta)
         if outcome.succeeded {
             calibrationProgress.nativeZoomTestSent = true
-            calibrationProgress.statusMessage = "Sent one modest native zoom pulse. Did your Mac screen magnify?"
+            calibrationProgress.statusMessage = direction > 0 ? "Did your Mac screen magnify?" : "Restore pulse sent. Confirm if the zoom worked."
         } else {
             calibrationProgress.nativeZoomTestSent = false
             calibrationProgress.statusMessage = outcome.reason ?? "Native zoom pulse failed."
@@ -419,6 +506,10 @@ public final class WheelSeeController: ObservableObject {
     /// real visible native macOS screen magnification.
     @discardableResult
     public func confirmCalibrationAndEnable(enableImmediately: Bool = true) -> Bool {
+        guard preferencesBeforeCalibration != nil,
+              calibrationProgress.attributionReady,
+              calibrationProgress.nativeZoomTestSent,
+              permissions.accessibilityGranted else { return false }
         let currentPostDest = preferences.postDestination
         let currentOS = NativeZoomAdapter.currentOSVersionString
         let proposed: SelectedDeviceCalibration? = engineStorage.withLock { bundle in
@@ -441,6 +532,7 @@ public final class WheelSeeController: ObservableObject {
         scrollTap = nil
 
         engineStorage.withLock { bundle in
+            bundle.calibrationGeneration &+= 1
             bundle.calibrationAccumulator = nil
             bundle.engine.applyCalibration(cal)
             if enableImmediately {
@@ -450,17 +542,33 @@ public final class WheelSeeController: ObservableObject {
             }
         }
 
+        guard engineStorage.withLock({ $0.engine.calibration != nil }) else {
+            calibrationProgress.statusMessage = "Mouse disconnected. Reconnect it and try again."
+            calibrationProgress.attributionReady = false
+            return false
+        }
+        syncPublishedState()
+        guard preferencesStore.save(preferences) else {
+            if let previous = preferencesBeforeCalibration {
+                engineStorage.withLock { $0.engine.restoreCalibrationPreferences(previous) }
+                zoomAdapter = NativeZoomAdapter(postLocation: NativeZoomPostLocation(destination: previous.postDestination))
+            }
+            preferencesBeforeCalibration = nil
+            calibrationProgress = CalibrationProgress()
+            calibrationProgress.statusMessage = "Could not save calibration. Check disk access, then retry setup."
+            syncPublishedState()
+            return false
+        }
+        preferencesBeforeCalibration = nil
         calibrationProgress.isCapturing = false
         calibrationProgress.nativeZoomUserConfirmed = true
-        calibrationProgress.statusMessage = "Calibrated \(cal.displayName) via \(cal.attributionMode.rawValue)."
+        calibrationProgress.statusMessage = "Calibration saved. Your mouse is ready."
 
-        // Re-check permissions immediately so Input Monitoring is enforced if boundedHIDCorrelation was selected.
+        // Re-check permissions immediately so Input Monitoring is enforced for correlated modes.
         refreshPermissions()
-
         if operationalState.isActive {
             ensureScrollTapRunning(mode: .active)
         }
-        preferencesStore.save(preferences)
         return true
     }
 
@@ -476,6 +584,18 @@ public final class WheelSeeController: ObservableObject {
             return effectiveMode == .boundedHIDCorrelation || effectiveMode == .hidppThumbWheelCorrelation
         }
         let perms = PermissionService.currentSnapshot(inputMonitoringRequired: requiresIM)
+        if !perms.accessibilityGranted && calibrationProgress.isCapturing {
+            scrollTap?.stop()
+            scrollTap = nil
+            engineStorage.withLock { bundle in
+                bundle.calibrationGeneration &+= 1
+                bundle.calibrationAccumulator = nil
+            }
+            calibrationProgress.isCapturing = false
+            calibrationProgress.attributionReady = false
+            calibrationProgress.nativeZoomTestSent = false
+            calibrationProgress.statusMessage = "Accessibility permission changed. Allow access, then retry."
+        }
         let suspended: Bool = engineStorage.withLock { bundle in
             bundle.engine.updatePermissions(perms)
             return bundle.engine.isSuspended
@@ -502,7 +622,7 @@ public final class WheelSeeController: ObservableObject {
         if !perms.isAuthorizedForActiveTap && !calibrationProgress.isCapturing {
             scrollTap?.stop()
             scrollTap = nil
-        } else if perms.isAuthorizedForActiveTap && !calibrationProgress.isCapturing {
+        } else if perms.isAuthorizedForActiveTap && !calibrationProgress.isCapturing && preferencesBeforeCalibration == nil {
             let alreadyHealthy = operationalState.isActive && (scrollTap?.isRunning ?? false)
             if !alreadyHealthy {
                 attemptSafeRecoveryIfEligible()
@@ -523,13 +643,32 @@ public final class WheelSeeController: ObservableObject {
         let tap = ScrollEventTap(
             mode: mode,
             zoomAdapter: zoomAdapter,
-            classifyHandler: { snapshot in
-                storage.withLock { bundle in
-                    bundle.engine.classify(snapshot)
+            classifyHandler: { [weak self] snapshot in
+                let (decision, shouldCheck): (ClassificationDecision, Bool) = storage.withLock { bundle in
+                    let decision = bundle.engine.classify(snapshot)
+                    if snapshot.hasNonZeroHorizontalAxis && !snapshot.hasNonZeroVerticalOrTertiaryAxis,
+                       snapshot.userData != WheelSeeEventConstants.originMarker {
+                        if case .passThrough(let reason) = decision {
+                            bundle.lastHorizontalPassThroughReason = reason
+                        } else {
+                            bundle.lastHorizontalPassThroughReason = nil
+                        }
+                    }
+                    let mismatch = decision == .passThrough(.hidCorrelationSourceProcessMismatch)
+                    let due = snapshot.timestampNs >= bundle.lastRecoverySignalNs
+                        && snapshot.timestampNs - bundle.lastRecoverySignalNs >= 500_000_000
+                    if mismatch && due { bundle.lastRecoverySignalNs = snapshot.timestampNs }
+                    return (decision, mismatch && due)
                 }
+                if shouldCheck {
+                    Task { @MainActor [weak self] in
+                        self?.revalidateDriverAndRecover()
+                    }
+                }
+                return decision
             },
             diagnosticObserver: { [weak self] snapshot in
-                let updatedCounts: (direct: Int, hid: Int, ambiguous: Int)? = storage.withLock { bundle in
+                let updatedCounts: (direct: Int, hid: Int, ambiguous: Int, ready: Bool, generation: UInt64)? = storage.withLock { bundle in
                     guard var acc = bundle.calibrationAccumulator else { return nil }
                     let recentHID = bundle.engine.hidBuffer.snapshotChronological()
                     let recentHIDPP = bundle.recentHIDPPSamples
@@ -538,18 +677,22 @@ public final class WheelSeeController: ObservableObject {
                     return (
                         acc.directSenderMatches,
                         acc.hidCorrelatedMatches + acc.hidppThumbWheelMatches,
-                        acc.ambiguousEvents
+                        acc.ambiguousEvents,
+                        acc.buildProposedCalibration(nativeZoomVerified: false, nowUptimeNs: snapshot.timestampNs) != nil,
+                        bundle.calibrationGeneration
                     )
                 }
                 if let updatedCounts {
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
+                        guard let self, self.calibrationProgress.isCapturing,
+                              storage.withLock({ $0.calibrationGeneration == updatedCounts.generation }) else { return }
+                        self.calibrationProgress.attributionReady = updatedCounts.ready
                         self.calibrationProgress.directSenderMatches = updatedCounts.direct
                         self.calibrationProgress.hidCorrelatedMatches = updatedCounts.hid
                         self.calibrationProgress.ambiguousEvents = updatedCounts.ambiguous
                         if updatedCounts.direct >= 2 {
                             self.calibrationProgress.statusMessage = "Direct sender identity confirmed (\(updatedCounts.direct) events). Test native zoom next."
-                        } else if updatedCounts.hid >= 2 && updatedCounts.ambiguous == 0 {
+                        } else if updatedCounts.ready {
                             self.calibrationProgress.statusMessage = "Bounded HID correlation confirmed (\(updatedCounts.hid) events). Test native zoom next."
                         }
                     }
@@ -611,6 +754,20 @@ public final class WheelSeeController: ObservableObject {
             )
         }
         connectedDevices = devices
+        if let target = calibrationProgress.targetDevice,
+           (calibrationProgress.isCapturing || calibrationProgress.attributionReady),
+           !devices.contains(where: { $0.registryEntryID == target.registryEntryID && $0.senderRegistryIDs == target.senderRegistryIDs }) {
+            scrollTap?.stop()
+            scrollTap = nil
+            engineStorage.withLock { bundle in
+                bundle.calibrationGeneration &+= 1
+                bundle.calibrationAccumulator = nil
+            }
+            calibrationProgress.isCapturing = false
+            calibrationProgress.attributionReady = false
+            calibrationProgress.nativeZoomTestSent = false
+            calibrationProgress.statusMessage = "Mouse disconnected. Reconnect it and retry the wheel check."
+        }
         syncPublishedState()
         if operationalState.isActive && (rebound || scrollTap == nil || !(scrollTap?.isRunning ?? false)) {
             ensureScrollTapRunning(mode: .active)
@@ -619,18 +776,28 @@ public final class WheelSeeController: ObservableObject {
             scrollTap?.stop()
             scrollTap = nil
         }
+        scheduleRecoveryIfNeeded()
     }
 
     private func handleInvalidation(_ reason: InvalidationReason) {
+        recoveryTask?.cancel()
+        recoveryTask = nil
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
         scrollTap?.stop()
         scrollTap = nil
         let stillSuspended: Bool = engineStorage.withLock { bundle in
+            bundle.calibrationGeneration &+= 1
             bundle.calibrationAccumulator = nil
             bundle.recentHIDPPSamples.removeAll(keepingCapacity: true)
             bundle.engine.invalidate(reason: reason)
             return bundle.engine.isSuspended
+        }
+        if calibrationProgress.isCapturing || calibrationProgress.attributionReady {
+            calibrationProgress.isCapturing = false
+            calibrationProgress.attributionReady = false
+            calibrationProgress.nativeZoomTestSent = false
+            calibrationProgress.statusMessage = "Mouse or session changed. Retry the wheel check."
         }
         syncPublishedState()
 
@@ -653,6 +820,24 @@ public final class WheelSeeController: ObservableObject {
         default:
             break
         }
+        scheduleRecoveryIfNeeded()
+    }
+
+    private func scheduleRecoveryIfNeeded() {
+        guard recoveryTask == nil, preferences.isEnabled, preferences.autoRebindCalibration != nil,
+              !operationalState.isActive, preferencesBeforeCalibration == nil,
+              !engineStorage.withLock({ $0.engine.isSuspended }) else { return }
+        recoveryTask = Task { @MainActor [weak self] in
+            for delay in [UInt64(150_000_000), 350_000_000, 750_000_000, 1_500_000_000] {
+                do { try await Task.sleep(nanoseconds: delay) } catch { return }
+                guard let self, !Task.isCancelled, self.preferences.isEnabled,
+                      !self.operationalState.isActive, self.preferencesBeforeCalibration == nil,
+                      !self.engineStorage.withLock({ $0.engine.isSuspended }) else { break }
+                self.refreshPermissions()
+            }
+            guard !Task.isCancelled else { return }
+            self?.recoveryTask = nil
+        }
     }
 
     /// Re-queries connected devices (live HID monitor or read-only IORegistry) and attempts
@@ -671,8 +856,11 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func attemptSafeRecoveryIfEligible() {
+        guard preferencesBeforeCalibration == nil else { return }
         let currentOS = NativeZoomAdapter.currentOSVersionString
-        let verifiedDriverPID = Self.resolveUniqueVerifiedOptionsPlusAgentPID()
+        let mode = preferences.autoRebindCalibration?.attributionMode
+        let verifiedDriverPID = preferences.isEnabled && mode == .hidppThumbWheelCorrelation
+            ? Self.resolveUniqueVerifiedOptionsPlusAgentPID() : nil
         let (suspended, rebound): (Bool, Bool) = engineStorage.withLock { bundle in
             guard !bundle.engine.isSuspended else {
                 return (true, false)
@@ -709,7 +897,7 @@ public final class WheelSeeController: ObservableObject {
         }
     }
 
-    private func pollHealthAndPermissions() {
+    private func revalidateDriverAndRecover() {
         // Revalidate live Options+ agent provenance if the driver stopped or restarted with a new PID.
         let activeHIDPPPID: Int32? = engineStorage.withLock { bundle in
             guard let cal = bundle.engine.calibration,
@@ -726,6 +914,11 @@ public final class WheelSeeController: ObservableObject {
         }
 
         refreshPermissions()
+    }
+
+    private func pollHealthAndPermissions() {
+        let before = preferences.autoRebindCalibration
+        revalidateDriverAndRecover()
         if let tap = scrollTap, tap.recordedEventCount != latencySummary.totalRecorded {
             let nextSummary = tap.latencySummary()
             if nextSummary != latencySummary {
@@ -733,6 +926,9 @@ public final class WheelSeeController: ObservableObject {
             }
         }
         syncPublishedState()
+        if preferencesBeforeCalibration == nil && before != preferences.autoRebindCalibration {
+            preferencesStore.save(preferences)
+        }
     }
 
     /// Returns the single verified Logitech Options+ agent PID when unambiguous (`count == 1`),
@@ -819,7 +1015,8 @@ public final class WheelSeeController: ObservableObject {
                 bundle.engine.permissions,
                 bundle.engine.preferences,
                 bundle.engine.calibration,
-                bundle.engine.counters
+                bundle.engine.counters,
+                bundle.lastHorizontalPassThroughReason
             )
         }
         if operationalState != snap.0 { operationalState = snap.0 }
@@ -827,5 +1024,6 @@ public final class WheelSeeController: ObservableObject {
         if preferences != snap.2 { preferences = snap.2 }
         if activeCalibration != snap.3 { activeCalibration = snap.3 }
         if counters != snap.4 { counters = snap.4 }
+        if lastHorizontalPassThroughReason != snap.5 { lastHorizontalPassThroughReason = snap.5 }
     }
 }

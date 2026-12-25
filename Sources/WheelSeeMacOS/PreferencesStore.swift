@@ -13,7 +13,7 @@ public final class PreferencesStore: Sendable {
             let appSupport = FileManager.default.urls(
                 for: .applicationSupportDirectory,
                 in: .userDomainMask
-            ).first ?? FileManager.default.temporaryDirectory
+            ).first ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
             self.fileURL = appSupport
                 .appendingPathComponent("WheelSee", isDirectory: true)
                 .appendingPathComponent("preferences.json")
@@ -33,7 +33,8 @@ public final class PreferencesStore: Sendable {
             launchAtLogin: decoded.launchAtLogin,
             selectedDeviceKey: decoded.selectedDeviceKey,
             selectedDeviceDisplayName: decoded.selectedDeviceDisplayName,
-            postDestination: decoded.postDestination
+            postDestination: decoded.postDestination,
+            autoRebindCalibration: decoded.autoRebindCalibration?.persistedProfile()
         )
     }
 
@@ -44,7 +45,9 @@ public final class PreferencesStore: Sendable {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(preferences)
+            var durable = preferences
+            durable.autoRebindCalibration = preferences.autoRebindCalibration?.persistedProfile()
+            let data = try encoder.encode(durable)
             try data.write(to: fileURL, options: [.atomic])
             return true
         } catch {

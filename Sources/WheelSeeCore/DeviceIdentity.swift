@@ -249,6 +249,39 @@ public struct SelectedDeviceCalibration: Codable, Sendable, Equatable {
         self.osVersionString = try c.decodeIfPresent(String.self, forKey: .osVersionString)
     }
 
+    /// Durable calibration facts only. Registry IDs, uptime and driver PID belong
+    /// to a particular login/device generation and must never authorize a relaunch.
+    public func persistedProfile() -> SelectedDeviceCalibration {
+        SelectedDeviceCalibration(
+            registryEntryID: 0,
+            localSelectionKey: localSelectionKey,
+            vendorID: vendorID,
+            productID: productID,
+            locationID: locationID,
+            displayName: displayName,
+            transport: transport,
+            attributionMode: attributionMode,
+            hidToEventSign: hidToEventSign,
+            hidppDeviceIndex: hidppDeviceIndex,
+            hidppFeatureIndex: hidppFeatureIndex,
+            nativeZoomVerified: nativeZoomVerified,
+            calibratedAtUptimeNs: 0,
+            postDestination: postDestination,
+            osVersionString: osVersionString
+        )
+    }
+
+    /// Fresh runtime attribution is still mandatory; the stable profile only
+    /// remembers the attended result and the matching direction.
+    public var supportsAutomaticRebind: Bool {
+        guard nativeZoomVerified else { return false }
+        switch attributionMode {
+        case .directSenderID, .boundedHIDCorrelation: return true
+        case .hidppThumbWheelCorrelation:
+            return hidppDeviceIndex != nil && hidppFeatureIndex != nil
+        }
+    }
+
     public func matchesSenderID(_ senderID: UInt64) -> Bool {
         senderID != 0 && (senderID == registryEntryID || senderRegistryIDs.contains(senderID))
     }

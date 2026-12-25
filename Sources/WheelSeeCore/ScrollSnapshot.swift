@@ -40,7 +40,7 @@ public struct ScrollEventSnapshot: Sendable, Equatable {
     public let userData: Int64
     /// Positive sender IOKit registry ID if available from the event; 0 if absent/stripped.
     public let senderID: UInt64
-    /// Diagnostic-only source Unix PID (never used for attribution).
+    /// Live source Unix PID; an additional Options+ provenance check only, never sufficient alone.
     public let sourceProcessID: Int32
     public let isContinuous: Bool
     public let scrollPhase: Int64

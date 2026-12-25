@@ -99,6 +99,50 @@ final class WheelSeeCoreTests: XCTestCase {
         return engine
     }
 
+    func testBoundedCalibrationRebindsOnlyWithLiveUniqueMouseAndInputMonitoring() {
+        var engine = makeActiveEngine(mode: .boundedHIDCorrelation)
+        let persisted = engine.preferences
+        XCTAssertEqual(persisted.autoRebindCalibration?.registryEntryID, 0)
+        XCTAssertNotNil(persisted.autoRebindCalibration)
+
+        let fresh = DeviceFingerprint(
+            registryEntryID: 777, vendorID: mx4Bluetooth.vendorID, productID: mx4Bluetooth.productID,
+            locationID: mx4Bluetooth.locationID, productName: mx4Bluetooth.productName,
+            manufacturer: mx4Bluetooth.manufacturer, transportRaw: mx4Bluetooth.transportRaw,
+            supportsHorizontalWheel: true
+        )
+        engine = ZoomClassifierEngine(preferences: persisted, permissions: PermissionSnapshot(
+            accessibilityGranted: true, inputMonitoringGranted: false, inputMonitoringRequired: true
+        ))
+        engine.registerDevice(fresh)
+        XCTAssertFalse(engine.tryAutoRebind(nowUptimeNs: 10))
+        engine.updatePermissions(PermissionSnapshot(
+            accessibilityGranted: true, inputMonitoringGranted: true, inputMonitoringRequired: true
+        ))
+        XCTAssertTrue(engine.tryAutoRebind(nowUptimeNs: 20))
+        XCTAssertEqual(engine.calibration?.registryEntryID, fresh.registryEntryID)
+        // No old or missing raw evidence can trigger a zoom after reconnect.
+        XCTAssertEqual(engine.classify(ScrollEventSnapshot(timestampNs: 30, senderID: 0, lineAxis2: 1)),
+                       .passThrough(.hidCorrelationNoMatch))
+        engine.recordRawHIDSample(RawHIDWheelSample(timestampNs: 40, registryEntryID: fresh.registryEntryID,
+                                                  axis: .horizontal, rawDelta: 1))
+        XCTAssertEqual(engine.classify(ScrollEventSnapshot(timestampNs: 50, senderID: 0, lineAxis2: 1)),
+                       .emitNativeZoom(NormalizedZoomDelta(isContinuous: false, primaryDelta: 1, fixedPtDelta: 1)))
+    }
+
+    func testCancelledCalibrationRestoresSavedIntentWithoutStaleLiveIDs() {
+        var engine = makeActiveEngine()
+        let previous = engine.preferences
+        engine.invalidate(reason: .userDisabled)
+        engine.restoreCalibrationPreferences(previous)
+        XCTAssertTrue(engine.preferences.isEnabled)
+        XCTAssertNil(engine.calibration)
+        XCTAssertNotNil(engine.preferences.autoRebindCalibration)
+        XCTAssertFalse(engine.operationalState.isActive)
+        XCTAssertTrue(engine.tryAutoRebind(nowUptimeNs: 100))
+        XCTAssertTrue(engine.operationalState.isActive)
+    }
+
     // MARK: - 1. Authoritative unit selection, precision, carry, and reversal
 
     func testSingleAuthoritativeUnitNeverSumsOverlappingFields() {

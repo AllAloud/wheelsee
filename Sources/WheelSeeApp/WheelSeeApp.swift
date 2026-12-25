@@ -20,13 +20,13 @@ struct WheelSeeApp: App {
             } icon: {
                 MenuBarArtwork.image(for: controller.operationalState)
             }
-            .accessibilityLabel("WheelSee: \(controller.operationalState.statusTitle)")
+            .accessibilityLabel("WheelSee: \(controller.statusTitleForUI)")
         }
         .menuBarExtraStyle(.window)
 
         Window("WheelSee Calibration", id: "calibration") {
             CalibrationWindowView(controller: controller)
-                .frame(minWidth: 460, minHeight: 460)
+                .frame(minWidth: 460, minHeight: 470)
                 .onAppear {
                     controller.startServices()
                     NSApp.setActivationPolicy(.regular)

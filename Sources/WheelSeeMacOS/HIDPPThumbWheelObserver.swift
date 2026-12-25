@@ -50,6 +50,9 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
     private var lastDiscoveryAttemptNsBySlot: [UInt8: UInt64] = [:]
     private var deviceOpenedBySession = false
     private var active = true
+    private var queuedDiscoverySlots: [UInt8] = []
+    private var discoveryRunning = false
+    private var slotEpoch: [UInt8: UInt64] = [:]
 
     private let resolveRegistryID: @Sendable (Int, Int, UInt32) -> UInt64?
     private let onThumbWheelSample: @Sendable (HIDPPThumbWheelSample) -> Void
@@ -124,6 +127,8 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
             active = false
             thumbWheelFeatureBySlot.removeAll()
             lastDiscoveryAttemptNsBySlot.removeAll()
+            queuedDiscoverySlots.removeAll()
+            slotEpoch.removeAll()
             let p = pendingDiscovery
             pendingDiscovery = nil
             let opened = deviceOpenedBySession
@@ -141,20 +146,53 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
         triggerDiscovery(slots: isReceiver ? [1, 2, 3, 4, 5, 6] : [0xFF, 1, 2, 3, 4, 5, 6])
     }
 
-    func triggerDiscovery(slots: [UInt8]) {
-        discoveryQueue.async { [weak self] in
-            guard let self else { return }
-            for slot in slots {
-                guard self.lock.withLock({ self.active }) else { return }
-                if self.lock.withLock({ self.thumbWheelFeatureBySlot[slot] != nil }) {
-                    continue
+    /// Coalesce overlapping discovery requests. An actually active slot moves
+    /// to the front, behind at most the one query already in progress.
+    func triggerDiscovery(slots: [UInt8], priority: Bool = false) {
+        let startWorker: Bool = lock.withLock {
+            guard active else { return false }
+            for slot in slots where thumbWheelFeatureBySlot[slot] == nil {
+                if let existing = queuedDiscoverySlots.firstIndex(of: slot) {
+                    if priority {
+                        queuedDiscoverySlots.remove(at: existing)
+                        queuedDiscoverySlots.insert(slot, at: 0)
+                    }
+                } else if pendingDiscovery?.deviceIndex != slot {
+                    if priority { queuedDiscoverySlots.insert(slot, at: 0) }
+                    else { queuedDiscoverySlots.append(slot) }
                 }
-                // First wireless reply behind a Bolt receiver can take ~1s if the mouse just woke.
-                if let featureIndex = self.queryThumbWheelFeatureIndexReadOnly(deviceIndex: slot, timeout: 1.2) {
-                    self.lock.withLock {
-                        if self.active {
-                            self.thumbWheelFeatureBySlot[slot] = featureIndex
-                        }
+            }
+            guard !discoveryRunning, !queuedDiscoverySlots.isEmpty else { return false }
+            discoveryRunning = true
+            return true
+        }
+        guard startWorker else { return }
+        discoveryQueue.async { [weak self] in self?.drainDiscoveryQueue() }
+    }
+
+    private func drainDiscoveryQueue() {
+        while true {
+            let next: (UInt8, UInt64)? = lock.withLock {
+                guard active else {
+                    discoveryRunning = false
+                    return nil
+                }
+                while !queuedDiscoverySlots.isEmpty {
+                    let slot = queuedDiscoverySlots.removeFirst()
+                    if thumbWheelFeatureBySlot[slot] == nil {
+                        return (slot, slotEpoch[slot, default: 0])
+                    }
+                }
+                discoveryRunning = false
+                return nil
+            }
+            guard let (slot, epoch) = next else { return }
+            // One bounded read-only query. A waking target is prioritized over
+            // the remaining inactive receiver slots.
+            if let feature = queryThumbWheelFeatureIndexReadOnly(deviceIndex: slot, timeout: 1.2) {
+                lock.withLock {
+                    if active && slotEpoch[slot, default: 0] == epoch {
+                        thumbWheelFeatureBySlot[slot] = feature
                     }
                 }
             }
@@ -240,16 +278,20 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
         //    read-only when the link is established.
         if packet.isDeviceConnectionNotification {
             let linkUp = packet.reportsEstablishedLink
-            let wasActive: Bool = lock.withLock {
+            let (wasActive, pendingToWake): (Bool, PendingDiscovery?) = lock.withLock {
                 thumbWheelFeatureBySlot.removeValue(forKey: packet.deviceIndex)
                 lastDiscoveryAttemptNsBySlot.removeValue(forKey: packet.deviceIndex)
-                return active
+                slotEpoch[packet.deviceIndex, default: 0] &+= 1
+                let pending = pendingDiscovery?.deviceIndex == packet.deviceIndex ? pendingDiscovery : nil
+                if pending != nil { pendingDiscovery = nil }
+                return (active, pending)
             }
+            pendingToWake?.semaphore.signal()
             if let regID = resolveRegistryID(vendorID, productID, locationID), regID != 0 {
                 onSlotLinkChanged?(regID, packet.deviceIndex, linkUp)
             }
             if wasActive && linkUp {
-                triggerDiscovery(slots: [packet.deviceIndex])
+                triggerDiscovery(slots: [packet.deviceIndex], priority: true)
             }
             return
         }
@@ -268,14 +310,14 @@ internal final class HIDPPInterfaceSession: @unchecked Sendable {
                 let shouldRetry: Bool = lock.withLock {
                     guard active else { return false }
                     let last = lastDiscoveryAttemptNsBySlot[packet.deviceIndex] ?? 0
-                    if nowNs &- last >= 3_000_000_000 {
+                    if nowNs >= last && nowNs - last >= 1_250_000_000 {
                         lastDiscoveryAttemptNsBySlot[packet.deviceIndex] = nowNs
                         return true
                     }
                     return false
                 }
                 if shouldRetry {
-                    triggerDiscovery(slots: [packet.deviceIndex])
+                    triggerDiscovery(slots: [packet.deviceIndex], priority: true)
                 }
             }
             return

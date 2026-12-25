@@ -86,6 +86,111 @@ final class WheelSeeMacOSTests: XCTestCase {
         XCTAssertEqual(decodedLegacy.sensitivity, 1.5, accuracy: 1e-9)
     }
 
+    @MainActor
+    func testCalibrationSurvivesPreferencesReloadAndControllerRelaunch() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("wheelsee-profile-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = PreferencesStore(fileURL: directory.appendingPathComponent("preferences.json"))
+        let device = DeviceFingerprint(
+            registryEntryID: 123, senderRegistryIDs: [321], vendorID: 0x046D, productID: 0xC548,
+            locationID: 42, productName: "MX Master 4", manufacturer: "Logitech",
+            transportRaw: "USB", supportsHorizontalWheel: true
+        )
+        for mode in [AttributionMode.directSenderID, .boundedHIDCorrelation, .hidppThumbWheelCorrelation] {
+            let calibration = SelectedDeviceCalibration(
+                registryEntryID: device.registryEntryID, senderRegistryIDs: device.senderRegistryIDs,
+                localSelectionKey: device.localSelectionKey, vendorID: device.vendorID, productID: device.productID,
+                locationID: device.locationID, displayName: device.displayName, transport: device.transport,
+                attributionMode: mode, hidToEventSign: -1, hidppDeviceIndex: 1, hidppFeatureIndex: 19,
+                verifiedDriverPID: 9876, nativeZoomVerified: true, calibratedAtUptimeNs: 1234567,
+                postDestination: .session, osVersionString: NativeZoomAdapter.currentOSVersionString
+            )
+            let old = WheelSeePreferences(
+                isEnabled: true, direction: .inverted, sensitivity: 2.5, selectedDeviceKey: device.localSelectionKey,
+                selectedDeviceDisplayName: device.displayName, autoRebindCalibration: calibration
+            )
+            // Migrate previously written versions which still encoded live sender/registry IDs.
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try JSONEncoder().encode(old).write(to: store.fileURL)
+            let loaded = store.load()
+            XCTAssertTrue(loaded.isEnabled)
+            XCTAssertEqual(loaded.autoRebindCalibration, calibration.persistedProfile())
+            XCTAssertEqual(loaded.autoRebindCalibration?.registryEntryID, 0)
+            XCTAssertTrue(loaded.autoRebindCalibration?.senderRegistryIDs.isEmpty == true)
+            XCTAssertNil(loaded.autoRebindCalibration?.verifiedDriverPID)
+            XCTAssertEqual(loaded.autoRebindCalibration?.calibratedAtUptimeNs, 0)
+            XCTAssertTrue(store.save(loaded))
+            XCTAssertEqual(store.load(), loaded)
+            let controller = WheelSeeController(preferencesStore: store, autoStart: false)
+            // Availability/permission may be absent in hosted CI, but the saved
+            // request survives and no stale live calibration authorizes interception.
+            XCTAssertTrue(controller.preferences.isEnabled)
+            XCTAssertNotNil(controller.preferences.autoRebindCalibration)
+            XCTAssertNil(controller.activeCalibration)
+            XCTAssertFalse(controller.operationalState.isActive)
+
+            var disabled = loaded
+            disabled.isEnabled = false
+            XCTAssertTrue(store.save(disabled))
+            XCTAssertFalse(WheelSeeController(preferencesStore: store, autoStart: false).preferences.isEnabled)
+        }
+
+        // A damaged calibration should not erase unrelated valid settings.
+        let invalid = """
+        {"direction":"inverted","isEnabled":true,"launchAtLogin":false,"sensitivity":2.5,"autoRebindCalibration":{"attributionMode":"unknown"}}
+        """
+        try Data(invalid.utf8).write(to: store.fileURL)
+        let recovered = store.load()
+        XCTAssertNil(recovered.autoRebindCalibration)
+        XCTAssertEqual(recovered.direction, .inverted)
+        XCTAssertEqual(recovered.sensitivity, 2.5)
+    }
+
+    func testEventSourceNeverSuppressesLocalInputAndPhaseCopyPreservesOriginal() throws {
+        let adapter = NativeZoomAdapter()
+        XCTAssertTrue(adapter.permitsLocalInputForTesting)
+        let event = try XCTUnwrap(CGEvent(
+            scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+            wheel1: 0, wheel2: 12, wheel3: 0
+        ))
+        event.setIntegerValueField(.scrollWheelEventScrollPhase, value: 2)
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
+        event.flags = []
+        let original = ScrollEventTap.snapshotEvent(event, timestampNs: 42)
+        let input = ScrollEventSnapshot(timestampNs: 42, senderID: 0, isContinuous: true, scrollPhase: 2, pointAxis2: 12)
+        let copy = try XCTUnwrap(ScrollEventTap.neutralizedHorizontalPhaseEvent(event, snapshot: input))
+        let forwarded = ScrollEventTap.snapshotEvent(copy, timestampNs: 42)
+        XCTAssertEqual(forwarded.scrollPhase, 2)
+        XCTAssertEqual(forwarded.momentumPhase, 0)
+        XCTAssertFalse(forwarded.hasNonZeroHorizontalAxis)
+        XCTAssertEqual(ScrollEventTap.snapshotEvent(event, timestampNs: 42), original)
+        XCTAssertNil(ScrollEventTap.neutralizedHorizontalPhaseEvent(event, snapshot: ScrollEventSnapshot(
+            timestampNs: 42, senderID: 0, isContinuous: true, scrollPhase: 2, pointAxis1: 4, pointAxis2: 12
+        )))
+
+        // Even an injected bad classifier is unable to consume a vertical or mixed-axis event.
+        let classified = LockedBox(false)
+        let emitted = LockedBox(false)
+        let tap = ScrollEventTap(
+            classifyHandler: { _ in
+                classified.set(true)
+                return .emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: 12, fixedPtDelta: 12))
+            }, tapDisabledHandler: { _ in false }, emitFailureHandler: { _ in }
+        )
+        tap.forceRunningStateForTesting(generation: 1)
+        tap.emitOverrideForTesting = { _ in emitted.set(true); return .ok }
+        let mixed = try XCTUnwrap(CGEvent(
+            scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+            wheel1: 7, wheel2: 3, wheel3: 0
+        ))
+        let result = try XCTUnwrap(tap.handleTapEvent(generation: 1, proxy: nil, type: .scrollWheel, event: mixed))
+        XCTAssertTrue(result.takeUnretainedValue() === mixed)
+        XCTAssertFalse(classified.get())
+        XCTAssertFalse(emitted.get())
+        tap.stop()
+    }
+
     func testDiscreteAndNegativeNativeZoomEventConstruction() {
         let adapter = NativeZoomAdapter(postLocation: .hid)
         XCTAssertEqual(adapter.postLocation.destination, .hid)
