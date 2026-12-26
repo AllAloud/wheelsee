@@ -10,9 +10,8 @@
   <img alt="Apple Silicon and Intel build targets" src="https://img.shields.io/badge/build_targets-Apple_Silicon_%7C_Intel-263F50">
 </p>
 <p align="center">
-  <a href="https://github.com/AllAloud/wheelsee/releases">Releases</a> ·
+  <a href="#getting-started">Install</a> · <a href="https://github.com/AllAloud/wheelsee/releases">Releases</a> ·
   <a href="#compatibility">Compatibility</a> ·
-  <a href="#getting-started">Getting started</a> ·
   <a href="https://github.com/AllAloud/wheelsee/issues">Feedback</a>
 </p>
 
@@ -28,7 +27,7 @@ Created for people who rely on screen magnification throughout the day, WheelSee
 - **Small and private.** Native Swift, no runtime third-party dependencies, no accounts, telemetry or persistent input recordings.
 - **Free and open source.** MIT-licensed, part of the [AllAloud](https://github.com/AllAloud) accessibility ecosystem.
 
-> **First release: 0.1.0.** Designed for Logitech MX Master 4 with Logi Bolt; the owner has confirmed everyday operation on Apple Silicon. See the compatibility matrix for tested configurations and limits.
+> **[Version 0.1.0 is available](https://github.com/AllAloud/wheelsee/releases/tag/v0.1.0)** for Apple Silicon and Intel. Designed for Logitech MX Master 4 with Logi Bolt; tested in everyday use on Apple Silicon. Install via a DMG or Homebrew.
 
 ### Menu bar
 
@@ -60,16 +59,24 @@ See the [0.1.0 release disposition](docs/qualification/2026-12-26-release-dispos
 
 ## Getting started
 
-### Download
+### Install with Homebrew
 
-Choose the disk image for your Mac from [GitHub Releases](https://github.com/AllAloud/wheelsee/releases):
+```bash
+brew install --cask allaloud/tap/wheelsee
+```
 
-- **Apple Silicon**: `WheelSee-<version>-arm64.dmg` (M-series Macs)
-- **Intel**: `WheelSee-<version>-x86_64.dmg`
+The [AllAloud tap](https://github.com/AllAloud/homebrew-tap) selects the correct native DMG for your Mac. New stable releases are synchronized automatically after both macOS installation checks pass. This is a project-maintained tap, not the official Homebrew catalog.
 
-Check **About This Mac** if unsure. Verify the DMG against the published SHA-256 checksum, open it, drag WheelSee into Applications, then eject the disk image. Launch the installed application from Applications, not from the mounted image.
+### Install manually
 
-**Signing:** WheelSee’s initial free releases use an ad-hoc signature and will not be Apple-notarized. macOS Gatekeeper may block the downloaded app. Only run a build you trust and have verified. Follow [Apple’s guidance for an individual app](https://support.apple.com/en-us/102445), if available, or build WheelSee from source. Do not disable macOS security globally.
+Choose your Mac architecture from the [latest GitHub release](https://github.com/AllAloud/wheelsee/releases/latest):
+
+- [**Apple Silicon (M-series)** — 0.1.0 DMG](https://github.com/AllAloud/wheelsee/releases/download/v0.1.0/WheelSee-0.1.0-arm64.dmg)
+- [**Intel** — 0.1.0 DMG](https://github.com/AllAloud/wheelsee/releases/download/v0.1.0/WheelSee-0.1.0-x86_64.dmg)
+
+Check About This Mac if unsure. Verify the DMG against [SHA256SUMS.txt](https://github.com/AllAloud/wheelsee/releases/download/v0.1.0/SHA256SUMS.txt), open it, drag WheelSee into Applications, then eject the disk image. Launch from Applications, not the mounted image.
+
+**Signing:** WheelSee 0.1.0 is ad-hoc signed and not Apple-notarized. macOS Gatekeeper may block downloaded apps, whether installed manually or by Homebrew. Only run a build you trust and have verified. Follow [Apple’s guidance for an individual app](https://support.apple.com/en-us/102445), if available, or build from source. Do not disable macOS security globally.
 
 ### Configure
 
@@ -81,6 +88,19 @@ Check **About This Mac** if unsure. Verify the DMG against the published SHA-256
 6. Turn the thumbwheel to adjust system magnification. Pause or quit WheelSee to restore normal horizontal scrolling.
 
 You can adjust direction and sensitivity in the menu bar. If the mouse or native Zoom settings change, pause and recalibrate. WheelSee is designed to pass through input when attribution or the native route cannot be verified. A system update or driver change may require requalification.
+
+### Update or uninstall
+
+Quit WheelSee before updating. With Homebrew:
+
+```bash
+brew update
+brew upgrade --cask allaloud/tap/wheelsee
+```
+
+For a manual update, replace WheelSee.app in Applications with the new version. Calibration and preferences are saved locally, but macOS may ask for permissions again after an update. An in-app updater is not included in 0.1.0.
+
+To uninstall, quit WheelSee and run `brew uninstall --cask allaloud/tap/wheelsee`, or move the manually installed app to Trash. Local preferences are retained.
 
 ### Build from source
 
