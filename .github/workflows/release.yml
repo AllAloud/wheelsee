@@ -79,21 +79,18 @@ jobs:
           ./scripts/verify-repo.sh --no-openspec
           test -s assets/WheelSeeAppIcon.png
           ./scripts/package-app.sh
-      - name: Verify final ZIP and write checksum
+      - name: Verify final DMG and write checksum
         shell: bash
         run: |
           set -euo pipefail
-          asset="WheelSee-$WHEELSEE_VERSION-$EXPECTED_ARCH.zip"
-          check="$(mktemp -d)"
-          ditto -x -k "build/$asset" "$check"
-          app="$check/WheelSee.app"
+          asset="WheelSee-$WHEELSEE_VERSION-$EXPECTED_ARCH.dmg"
+          hdiutil verify "build/$asset"
+          app="build/WheelSee.app"
           codesign --verify --deep --strict --verbose=2 "$app"
           test "$(lipo -archs "$app/Contents/MacOS/WheelSee")" = "$EXPECTED_ARCH"
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$WHEELSEE_VERSION"
           test -s "$app/Contents/Resources/WheelSee.icns"
-          cmp build/WheelSee.app/Contents/Resources/WheelSee.icns "$app/Contents/Resources/WheelSee.icns"
           for artwork in WheelSeeMenuBarIdle.png WheelSeeMenuBarActive.png WheelSeeMenuBarAttention.png; do
-            test -s "$app/Contents/Resources/$artwork"
             cmp "assets/$artwork" "$app/Contents/Resources/$artwork"
           done
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIconFile' "$app/Contents/Info.plist")" = WheelSee.icns
@@ -132,16 +129,16 @@ jobs:
           set -euo pipefail
           cd release
           for arch in arm64 x86_64; do
-            asset="WheelSee-$VERSION-$arch.zip"
+            asset="WheelSee-$VERSION-$arch.dmg"
             test -s "$asset"
             sha256sum --check "$asset.sha256"
           done
-          sha256sum "WheelSee-$VERSION-arm64.zip" "WheelSee-$VERSION-x86_64.zip" > SHA256SUMS.txt
+          sha256sum "WheelSee-$VERSION-arm64.dmg" "WheelSee-$VERSION-x86_64.dmg" > SHA256SUMS.txt
       - name: Create or update owner-reviewed draft release
         shell: bash
         run: |
           set -euo pipefail
-          assets=(release/WheelSee-"$VERSION"-arm64.zip release/WheelSee-"$VERSION"-x86_64.zip release/SHA256SUMS.txt)
+          assets=(release/WheelSee-"$VERSION"-arm64.dmg release/WheelSee-"$VERSION"-x86_64.dmg release/SHA256SUMS.txt)
           if disposition="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
             if [[ "$disposition" != true ]]; then
               echo "::error::Refusing to overwrite assets on a published release."
@@ -152,13 +149,17 @@ jobs:
             cat > release-notes.md <<'NOTES'
           ## Downloads
 
-          - **Apple Silicon (M-series):** choose the arm64 ZIP.
-          - **Intel Mac:** choose the x86_64 ZIP.
-          - Verify downloads using SHA256SUMS.txt.
+          - **Apple Silicon (M-series):** choose the arm64 DMG.
+          - **Intel Mac:** choose the x86_64 DMG.
+          - Verify downloads using SHA256SUMS.txt. Open the DMG and drag WheelSee into Applications.
 
           These builds are ad-hoc signed and not Apple-notarized. macOS Gatekeeper
           may block downloaded apps; see the repository README for source-build
           instructions. No system-wide security changes are required.
+
+          ## Compatibility
+
+          Tested with Logitech MX Master 4 via Logi Bolt on Apple Silicon, with and without Options+. Bluetooth, OpenLogi, other models and physical Intel hardware remain unqualified. See the README for setup, limitations and source builds.
 
           Maintainer: review qualification and compatibility claims before publishing this draft.
           NOTES

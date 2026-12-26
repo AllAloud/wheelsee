@@ -110,10 +110,15 @@ if [[ -n "${NOTARY_PROFILE:-}" ]]; then
     SIGNING_TIER="DEVELOPER ID SIGNED, NOTARIZED, AND STAPLED (DISTRIBUTABLE)"
 fi
 
+# The public download is a read-only drag-to-Applications disk image.
+# Keep the local ZIP for existing source-build and optional app notarization workflows.
+DIST_DMG="$BUILD_DIR/WheelSee-$RELEASE_VERSION-$ARCH.dmg"
+"$ROOT_DIR/scripts/build-app-dmg.sh" "$APP_BUNDLE" "$DIST_DMG"
+
 echo "== Signing & notarization disposition =="
 echo "Tier: $SIGNING_TIER"
 
 echo "== SHA-256 checksums =="
-shasum -a 256 "$MACOS_DIR/WheelSee" "$CONTENTS/Info.plist" "$DIST_ZIP"
+shasum -a 256 "$MACOS_DIR/WheelSee" "$CONTENTS/Info.plist" "$DIST_ZIP" "$DIST_DMG"
 
-echo "Packaging complete: $APP_BUNDLE ($DIST_ZIP)"
+echo "Packaging complete: $APP_BUNDLE ($DIST_DMG; local archive: $DIST_ZIP)"

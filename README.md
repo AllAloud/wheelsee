@@ -28,7 +28,7 @@ Created for people who rely on screen magnification throughout the day, WheelSee
 - **Small and private.** Native Swift, no runtime third-party dependencies, no accounts, telemetry or persistent input recordings.
 - **Free and open source.** MIT-licensed, part of the [AllAloud](https://github.com/AllAloud) accessibility ecosystem.
 
-> **Development status:** 0.1.0 is being independently qualified. Earlier attended tests demonstrated native zoom with the Logitech MX Master 4. Current hardening and final release checks are still in progress. No stable release is published yet.
+> **First release: 0.1.0.** Designed for Logitech MX Master 4 with Logi Bolt; the owner has confirmed everyday operation on Apple Silicon. See the compatibility matrix for tested configurations and limits.
 
 ### Menu bar
 
@@ -48,28 +48,28 @@ WheelSee currently focuses on one physical mouse: **Logitech MX Master 4**. Othe
 
 | Mouse | Connection and software | Evidence |
 | --- | --- | --- |
-| Logitech MX Master 4 | Logi Bolt + Logi Options+ | Native zoom demonstrated; final coexistence qualification in progress |
-| Logitech MX Master 4 | Logi Bolt, without Options+ | Native zoom demonstrated; final release qualification in progress |
+| Logitech MX Master 4 | Logi Bolt + Logi Options+ | Native zoom demonstrated and owner-confirmed in everyday use |
+| Logitech MX Master 4 | Logi Bolt, without Options+ | Native zoom and reconnect demonstrated in attended testing |
 | Logitech MX Master 4 | Bluetooth | Not tested |
 | Logitech MX Master 4 | OpenLogi | Not tested |
 | Other MX Master models and other mice | Any | Not tested |
 
 The physical test machine is a MacBook Pro M1 Max running macOS 27.2.1. The project targets macOS 13 and later and builds for Apple Silicon (arm64) and Intel (x86_64). A build target is not a guarantee of physical compatibility on every OS version or architecture.
 
-See the [2026-12-23 qualification receipt](docs/qualification/2026-12-23-wheelsee-0.1.0-qualification-receipt.md), the [initial 2026-12-22 device test](docs/qualification/2026-12-22-mx-master-4-qualification-receipt.md), and the [active qualification plan](openspec/changes/implement-native-thumbwheel-zoom/proposal.md).
+See the [0.1.0 release disposition](docs/qualification/2026-12-26-release-disposition.md), the [2026-12-23 qualification receipt](docs/qualification/2026-12-23-wheelsee-0.1.0-qualification-receipt.md), the [initial 2026-12-22 device test](docs/qualification/2026-12-22-mx-master-4-qualification-receipt.md), and the [active qualification plan](openspec/changes/implement-native-thumbwheel-zoom/proposal.md).
 
 ## Getting started
 
 ### Download
 
-Once 0.1.0 is approved, the [GitHub Releases](https://github.com/AllAloud/wheelsee/releases) page will provide a ZIP for each architecture:
+Choose the disk image for your Mac from [GitHub Releases](https://github.com/AllAloud/wheelsee/releases):
 
-- **Apple Silicon**: `WheelSee-<version>-arm64.zip` (M-series Macs)
-- **Intel**: `WheelSee-<version>-x86_64.zip`
+- **Apple Silicon**: `WheelSee-<version>-arm64.dmg` (M-series Macs)
+- **Intel**: `WheelSee-<version>-x86_64.dmg`
 
-Check **About This Mac** if unsure. Verify the ZIP against the published SHA-256 checksum, unzip it, and move WheelSee.app to Applications.
+Check **About This Mac** if unsure. Verify the DMG against the published SHA-256 checksum, open it, drag WheelSee into Applications, then eject the disk image. Launch the installed application from Applications, not from the mounted image.
 
-**Signing:** WheelSee's initial free releases will use an ad-hoc signature and will not be Apple-notarized. macOS Gatekeeper may block the downloaded app. Only run a build you trust and have verified. Follow [Apple’s guidance for an individual app](https://support.apple.com/en-us/102445), if available, or build WheelSee from source. Do not disable macOS security globally.
+**Signing:** WheelSee’s initial free releases use an ad-hoc signature and will not be Apple-notarized. macOS Gatekeeper may block the downloaded app. Only run a build you trust and have verified. Follow [Apple’s guidance for an individual app](https://support.apple.com/en-us/102445), if available, or build WheelSee from source. Do not disable macOS security globally.
 
 ### Configure
 
@@ -94,7 +94,7 @@ cd wheelsee
 open build/WheelSee.app
 ```
 
-Local builds are ad-hoc signed by default. After rebuilding, macOS may require you to remove and re-add the app in **Privacy & Security → Accessibility** (and **Input Monitoring** when using Logi Options+). No paid Apple Developer account is required. Optional Developer ID signing and Apple notarization remain supported via `CODESIGN_IDENTITY` and `NOTARY_PROFILE` in `scripts/package-app.sh`.
+Release and local builds are ad-hoc signed by default. After updating or rebuilding, macOS may require you to remove and re-add the app in **Privacy & Security → Accessibility** (and **Input Monitoring** when using Logi Options+). No paid Apple Developer account is required. Optional Developer ID signing and Apple notarization remain supported via `CODESIGN_IDENTITY` and `NOTARY_PROFILE` in `scripts/package-app.sh`.
 
 **Options+ and macOS Accessibility Zoom:** On one owner-tested MX Master 4 configuration, Logitech Options+ directed ordinary vertical scrolling to the wrong pane while screen magnification was active, even with WheelSee quit. Disabling Logitech Smooth Scrolling reduced but did not eliminate it; temporarily stopping the Logitech agent restored correct targeting. This is an external compatibility observation, not a requirement to disable Options+ or an assertion about every setup. WheelSee does not remap ordinary vertical scrolling.
 
