@@ -198,6 +198,37 @@ final class WheelSeeCoreTests: XCTestCase {
         XCTAssertEqual(missing.verticalDescription, "Waiting for access")
     }
 
+    func testExperimentalOpenLogiDirectModeNeverClaimsSyntheticInput() throws {
+        var engine = makeOptionsPlusEngineForScrollSequence()
+        let options = try XCTUnwrap(engine.calibration)
+        let direct = SelectedDeviceCalibration(registryEntryID: options.registryEntryID,
+            senderRegistryIDs: options.senderRegistryIDs, localSelectionKey: options.localSelectionKey,
+            vendorID: options.vendorID, productID: options.productID, locationID: options.locationID,
+            displayName: options.displayName, transport: options.transport,
+            attributionMode: .directSenderID, nativeZoomVerified: true, calibratedAtUptimeNs: 10)
+        engine.applyCalibration(direct)
+        engine.reconcileVerifiedDriverContext(.openLogiCandidate)
+        XCTAssertTrue(engine.tryAutoRebind(nowUptimeNs: 20))
+        XCTAssertEqual(engine.calibration?.attributionMode, .directSenderID)
+        for event in [
+            ScrollEventSnapshot(timestampNs: 21, sourceProcessID: 999, pointAxis2: 4),
+            ScrollEventSnapshot(timestampNs: 22, senderID: otherMouse.registryEntryID, pointAxis2: 4),
+            ScrollEventSnapshot(timestampNs: 23, senderID: options.registryEntryID, momentumPhase: 2, pointAxis2: 4),
+            ScrollEventSnapshot(timestampNs: 24, senderID: options.registryEntryID, pointAxis1: 1, pointAxis2: 4)
+        ] {
+            if case .emitNativeZoom = engine.classify(event) { XCTFail("Unqualified input was captured") }
+        }
+        let target = ScrollEventSnapshot(timestampNs: 25, senderID: options.registryEntryID, pointAxis2: 4)
+        if case .emitNativeZoom = engine.classify(target) {} else { XCTFail("Verified direct input lost") }
+        var prefs = engine.preferences
+        prefs.verticalCompatibilityEnabled = true
+        engine.updatePreferences(prefs)
+        engine.updateVerticalDriverPID(1234)
+        XCTAssertFalse(engine.isVerticalCompatibilityReady)
+        engine.reconcileVerifiedDriverContext(.ambiguous)
+        XCTAssertFalse(engine.tryAutoRebind(nowUptimeNs: 30, verifiedDriverPID: 1234))
+    }
+
     func testVerifiedResolverDoesNotInventDirectOrUnrelatedProfiles() throws {
         let engine = makeOptionsPlusEngineForScrollSequence()
         let options = try XCTUnwrap(engine.preferences.autoRebindCalibration)

@@ -645,6 +645,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         // A conflicting driver or unavailable process scan cannot authorize
         // the Logitech route, even with a previously valid saved profile.
         guard verifiedDriverContext != .ambiguous, verifiedDriverContext != .absent,
+              verifiedDriverContext != .openLogiCandidate,
               !isSuspended,
               permissions.accessibilityGranted, permissions.inputMonitoringGranted,
               permissions.inputMonitoringReady,
