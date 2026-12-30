@@ -80,24 +80,49 @@ struct MenuBarContentView: View {
                     set: { controller.setEnabled($0) }
                 )
             )
-            .disabled((controller.activeCalibration == nil && controller.preferences.autoRebindCalibration == nil) || !controller.permissions.accessibilityGranted)
+            .disabled(controller.verticalSetupCapturing
+                || (controller.activeCalibration == nil && controller.preferences.autoRebindCalibration == nil)
+                || !controller.permissions.accessibilityGranted)
             .accessibilityHint(
                 controller.activeCalibration == nil
                     ? "Calibrate a selected mouse before enabling thumbwheel zoom."
                     : "Turns native thumbwheel zoom on or off."
             )
 
-            if controller.verticalCompatibilityAvailable || controller.preferences.verticalCompatibilityEnabled {
+            if !controller.verticalSetupRequested &&
+                (controller.verticalCompatibilityAvailable || controller.preferences.verticalCompatibilityEnabled) {
                 Toggle("Logitech scroll compatibility (experimental)", isOn: Binding(
                     get: { controller.preferences.verticalCompatibilityEnabled },
                     set: { controller.setVerticalCompatibilityEnabled($0) }
                 ))
-                .accessibilityHint("Optional full-screen Zoom compatibility trial. One display only; requires a calibrated Options+ mouse. Uses undocumented read-only geometry; preserves momentum. Off by default.")
+                .accessibilityHint("Optional full-screen Zoom compatibility trial. One display only; requires a verified Options+ mouse. Uses undocumented read-only geometry; preserves momentum. Off by default.")
                 if controller.preferences.verticalCompatibilityEnabled {
                     Text(controller.verticalCompatibilityActive
                         ? "Trial armed for Full Screen Zoom on one display. Turn off immediately if vertical scrolling worsens."
-                        : "Requires a uniquely calibrated Options+ mouse and both permissions. Normal scroll is unchanged.")
+                        : "Requires a uniquely verified Options+ mouse and both permissions. Normal scroll is unchanged.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if controller.verticalSetupRequested || (controller.verticalSetupCandidate != nil && !controller.verticalCompatibilityAvailable) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if controller.verticalSetupRequested {
+                        Text(controller.verticalSetupMessage).font(.caption).fixedSize(horizontal: false, vertical: true)
+                        if controller.verticalSetupCapturing {
+                            Text("Observed: \(controller.verticalSetupPositive)/2 one direction, \(controller.verticalSetupNegative)/2 other direction")
+                                .font(.caption).accessibilityLabel("Vertical observation progress")
+                                .accessibilityValue("\(controller.verticalSetupPositive) of 2, \(controller.verticalSetupNegative) of 2")
+                            Button("Enable compatibility") { controller.finishVerticalCompatibilitySetup() }
+                                .buttonStyle(.borderedProminent).disabled(!controller.verticalSetupReady)
+                        } else {
+                            Button("Start input check") { controller.beginVerticalCompatibilitySetup() }
+                                .buttonStyle(.borderedProminent)
+                        }
+                        Button("Cancel setup") { controller.cancelVerticalCompatibilitySetup() }
+                    } else if let device = controller.verticalSetupCandidate {
+                        Button("Set up Logitech scroll compatibility…") { controller.beginVerticalCompatibilitySetup() }
+                            .buttonStyle(.bordered)
+                            .accessibilityHint("Observe the main wheel of \(device.displayName) without remapping input or calibrating thumbwheel zoom.")
+                    }
                 }
             }
             if controller.preferences.isEnabled || controller.preferences.verticalCompatibilityEnabled {
@@ -113,7 +138,7 @@ struct MenuBarContentView: View {
 
             if controller.permissions.missingAccessibility
                 || controller.permissions.missingRequiredInputMonitoring
-                || controller.permissions.requiredMonitoringUnavailable {
+                || controller.permissions.requiredMonitoringUnavailable || controller.needsVerticalAccess {
                 PermissionRecoveryControls(controller: controller)
             }
         }
@@ -151,6 +176,7 @@ struct MenuBarContentView: View {
                 }
                 .labelsHidden()
                 .accessibilityLabel("Select physical mouse")
+                .disabled(controller.verticalSetupRequested)
             }
 
             HStack(alignment: .top, spacing: 8) {
@@ -191,6 +217,7 @@ struct MenuBarContentView: View {
                     }
                     .font(.caption2)
                     .accessibilityLabel("Clear calibration")
+                    .disabled(controller.verticalSetupRequested)
                     .accessibilityHint("Clears the current mouse calibration and returns WheelSee to pass-through mode.")
                 }
             } else if let saved = controller.preferences.autoRebindCalibration {
@@ -210,6 +237,7 @@ struct MenuBarContentView: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
+            .disabled(controller.verticalSetupRequested)
             .accessibilityHint("Opens the attended calibration window to verify your thumbwheel and native zoom.")
         }
     }

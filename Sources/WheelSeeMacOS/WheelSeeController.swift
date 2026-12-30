@@ -22,6 +22,7 @@ public struct CalibrationProgress: Sendable, Equatable {
 private struct EngineStateBundle {
     var engine: ZoomClassifierEngine
     var calibrationAccumulator: CalibrationAccumulator?
+    var verticalSetupAccumulator: VerticalSetupAccumulator?
     var recentHIDPPSamples: [HIDPPThumbWheelSample] = []
     var calibrationGeneration: UInt64 = 0
     var lastRecoverySignalNs: UInt64 = 0
@@ -44,6 +45,18 @@ public final class WheelSeeController: ObservableObject {
     @Published public private(set) var lastHorizontalPassThroughReason: PassThroughReason?
     @Published public private(set) var verticalCompatibilityActive = false
     @Published public private(set) var verticalCompatibilityAvailable = false
+    @Published public private(set) var verticalSetupRequested = false
+    @Published public private(set) var verticalSetupCapturing = false
+    @Published public private(set) var verticalSetupPositive = 0
+    @Published public private(set) var verticalSetupNegative = 0
+    @Published public private(set) var verticalSetupMessage = ""
+    public var verticalSetupReady: Bool { verticalSetupPositive >= 2 && verticalSetupNegative >= 2 }
+    public var verticalSetupCandidate: DeviceFingerprint? {
+        guard driverPresence.scanComplete, driverPresence.optionsPlusCount == 1,
+              driverPresence.openLogiCount == 0 else { return nil }
+        let candidates = connectedDevices.filter { VerticalCompatibilityProfile.isEligible($0) }
+        return candidates.count == 1 ? candidates[0] : nil
+    }
     @Published public private(set) var driverPresence = MouseDriverPresence()
     @Published public private(set) var mouseProfileStatus = MouseProfileStatus()
     @Published public private(set) var routingDiagnosticsActive = false
@@ -54,9 +67,15 @@ public final class WheelSeeController: ObservableObject {
     @Published public private(set) var spiSelfCheckPassed: Bool
     @Published public private(set) var senderBridgeAvailable: Bool
 
+    public var needsVerticalAccess: Bool {
+        (verticalSetupRequested || preferences.verticalCompatibilityEnabled)
+            && (!permissions.inputMonitoringGranted || !permissions.inputMonitoringReady)
+    }
+
     public var needsPermissionRecovery: Bool {
-        (preferences.isEnabled || preferences.verticalCompatibilityEnabled)
-            && (!permissions.isAuthorizedForActiveTap || permissions.requiredMonitoringUnavailable)
+        ((preferences.isEnabled || preferences.verticalCompatibilityEnabled)
+            && (!permissions.isAuthorizedForActiveTap || permissions.requiredMonitoringUnavailable))
+            || needsVerticalAccess
     }
 
     private var anyRouteReady: Bool {
@@ -65,7 +84,7 @@ public final class WheelSeeController: ObservableObject {
 
     public var statusTitleForUI: String {
         if needsPermissionRecovery {
-            return permissions.isAuthorizedForActiveTap ? "Device Monitoring Unavailable" : "Permission Required"
+            return permissions.inputMonitoringGranted && permissions.isAuthorizedForActiveTap ? "Device Monitoring Unavailable" : "Permission Required"
         }
         if operationalState == .awaitingCalibration, preferences.autoRebindCalibration != nil {
             return "Waiting for Mouse"
@@ -75,6 +94,9 @@ public final class WheelSeeController: ObservableObject {
 
     public var statusDescriptionForUI: String {
         if needsPermissionRecovery {
+            if needsVerticalAccess && permissions.isReadyForActiveTap {
+                return "Logitech compatibility needs Input Monitoring. A verified direct thumbwheel route can remain available."
+            }
             return permissions.isAuthorizedForActiveTap
                 ? OperationalState.monitoringUnavailable.statusDescription
                 : OperationalState.permissionRequired(permissions).statusDescription
@@ -128,8 +150,9 @@ public final class WheelSeeController: ObservableObject {
         initialPrefs.isEnabled = canAutoRebind
         initialPrefs.postDestination = effectiveLocation.destination
         initialPrefs.launchAtLogin = LoginItemController.isEnabled
-        let requiresIM = (canAutoRebind || loaded.verticalCompatibilityEnabled)
-            && (savedMode == .hidppThumbWheelCorrelation || savedMode == .boundedHIDCorrelation)
+        let requiresIM = (loaded.verticalCompatibilityEnabled && loaded.verticalCompatibilityProfile != nil)
+            || ((canAutoRebind || loaded.verticalCompatibilityEnabled)
+                && (savedMode == .hidppThumbWheelCorrelation || savedMode == .boundedHIDCorrelation))
         let perms = PermissionService.currentSnapshot(inputMonitoringRequired: requiresIM)
         let initialEngine = ZoomClassifierEngine(preferences: initialPrefs, permissions: perms)
 
@@ -264,6 +287,7 @@ public final class WheelSeeController: ObservableObject {
     /// Immediate fail-open disable path: tears down event tap, resets transient state,
     /// and restores normal horizontal scrolling without changing OS or driver preferences.
     public func disableImmediately() {
+        if verticalSetupRequested { stopVerticalSetup(keepRequested: false, message: "") }
         verticalGeometry.invalidate()
         if let previous = preferencesBeforeCalibration {
             engineStorage.withLock { $0.engine.restoreCalibrationPreferences(previous) }
@@ -337,6 +361,103 @@ public final class WheelSeeController: ObservableObject {
         scheduleRecoveryIfNeeded()
     }
 
+    /// Explicit independent observation-only setup, direct Bluetooth only.
+    /// Existing horizontal intent is preserved and restored after observation.
+    public func beginVerticalCompatibilitySetup() {
+        guard !calibrationProgress.isCapturing, !verticalSetupCapturing,
+              preferencesBeforeCalibration == nil else { return }
+        verticalSetupRequested = true
+        refreshPermissions(userInitiated: true)
+        guard let device = verticalSetupCandidate,
+              let pid = Self.resolveUniqueVerifiedOptionsPlusAgentPID(),
+              permissions.accessibilityGranted, permissions.inputMonitoringGranted,
+              permissions.inputMonitoringReady else {
+            verticalSetupMessage = "Grant required access and connect one individual Logitech Bluetooth mouse with Options+."
+            return
+        }
+        preferencesBeforeCalibration = preferences
+        scrollTap?.stop()
+        scrollTap = nil
+        engineStorage.withLock { bundle in
+            bundle.engine.invalidate(reason: .driverOrTopologyChanged)
+            bundle.calibrationGeneration &+= 1
+            bundle.verticalSetupAccumulator = VerticalSetupAccumulator(device: device, verifiedPID: pid)
+        }
+        verticalSetupPositive = 0
+        verticalSetupNegative = 0
+        verticalSetupCapturing = true
+        verticalSetupMessage = "Roll only the main wheel twice in each direction. Nothing is remapped during this check."
+        ensureScrollTapRunning(mode: .listenOnly)
+        if !(scrollTap?.isRunning ?? false) {
+            stopVerticalSetup(keepRequested: true, message: "Could not observe input. Recheck permissions.")
+        }
+        syncPublishedState()
+    }
+
+    public func cancelVerticalCompatibilitySetup() {
+        stopVerticalSetup(keepRequested: false, message: "")
+        refreshPermissions()
+    }
+
+    private func stopVerticalSetup(keepRequested: Bool, message: String) {
+        if verticalSetupCapturing {
+            scrollTap?.stop()
+            scrollTap = nil
+            let previous = preferencesBeforeCalibration
+            preferencesBeforeCalibration = nil
+            engineStorage.withLock { bundle in
+                bundle.verticalSetupAccumulator = nil
+                bundle.calibrationGeneration &+= 1
+                if let previous { bundle.engine.restoreCalibrationPreferences(previous) }
+            }
+        }
+        verticalSetupCapturing = false
+        verticalSetupRequested = keepRequested
+        verticalSetupPositive = 0
+        verticalSetupNegative = 0
+        verticalSetupMessage = message
+        syncPublishedState()
+    }
+
+    /// The owner explicitly accepts the observed vertical route. This does
+    /// not require or perform a horizontal calibration or native zoom pulse.
+    public func finishVerticalCompatibilitySetup() {
+        guard verticalSetupCapturing, let previous = preferencesBeforeCalibration else { return }
+        let detected = Self.detectKnownDriverPresence()
+        let live = verticalSetupCandidate
+        let profile: VerticalCompatibilityProfile? = engineStorage.withLock { bundle in
+            guard let acc = bundle.verticalSetupAccumulator,
+                  detected.presence.scanComplete, detected.presence.openLogiCount == 0,
+                  detected.optionsPlusPIDs == [acc.verifiedPID],
+                  let live, live == acc.device,
+                  bundle.engine.connectedDevices[live.registryEntryID] == acc.device,
+                  bundle.engine.permissions.inputMonitoringGranted,
+                  bundle.engine.permissions.inputMonitoringReady,
+                  bundle.engine.permissions.accessibilityGranted else { return nil }
+            return acc.profile(osVersionString: NativeZoomAdapter.currentOSVersionString)
+        }
+        guard let profile else {
+            stopVerticalSetup(keepRequested: true, message: "Input identity changed or both directions are not verified. Retry.")
+            refreshPermissions()
+            return
+        }
+        stopVerticalSetup(keepRequested: false, message: "")
+        var updated = previous
+        updated.verticalCompatibilityProfile = profile
+        updated.verticalCompatibilityEnabled = true
+        engineStorage.withLock { $0.engine.restoreCalibrationPreferences(updated) }
+        syncPublishedState()
+        guard preferencesStore.save(preferences) else {
+            engineStorage.withLock { $0.engine.restoreCalibrationPreferences(previous) }
+            syncPublishedState()
+            verticalSetupRequested = true
+            verticalSetupMessage = "Could not save the verified profile. Retry."
+            refreshPermissions()
+            return
+        }
+        refreshPermissions(userInitiated: true)
+    }
+
     public func setVerticalCompatibilityEnabled(_ enabled: Bool) {
         verticalGeometry.invalidate()
         var updated = preferences
@@ -401,6 +522,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     public func resetCalibration() {
+        guard !verticalSetupRequested else { return }
         preferencesBeforeCalibration = nil
         recoveryTask?.cancel()
         recoveryTask = nil
@@ -437,6 +559,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     public func selectDevice(_ device: DeviceFingerprint) {
+        guard !verticalSetupRequested else { return }
         if preferences.selectedDeviceKey == device.localSelectionKey { return }
         var updated = preferences
         updated.selectedDeviceKey = device.localSelectionKey
@@ -458,6 +581,7 @@ public final class WheelSeeController: ObservableObject {
     // MARK: - Attended calibration flow
 
     public func beginCalibration(for device: DeviceFingerprint) {
+        guard !verticalSetupRequested else { return }
         refreshPermissions()
         refreshConnectedDevicesIfNeeded()
         hidMonitor?.rediscoverHIDPPFeatures()
@@ -665,7 +789,8 @@ public final class WheelSeeController: ObservableObject {
         let detected = Self.detectKnownDriverPresence()
         if driverPresence != detected.presence { driverPresence = detected.presence }
         if preferencesBeforeCalibration == nil,
-           preferences.autoRebindCalibration?.attributionMode == .hidppThumbWheelCorrelation
+           preferences.verticalCompatibilityProfile != nil
+            || preferences.autoRebindCalibration?.attributionMode == .hidppThumbWheelCorrelation
             || preferences.verifiedProfiles.contains(where: { $0.attributionMode == .hidppThumbWheelCorrelation }) {
             let context: VerifiedDriverContext = !detected.presence.scanComplete || detected.presence.openLogiCount > 0
                 ? .ambiguous : VerifiedDriverContext(verifiedPIDs: detected.optionsPlusPIDs)
@@ -678,7 +803,9 @@ public final class WheelSeeController: ObservableObject {
             }
             syncPublishedState()
         }
+        let verticalNeedsRaw = verticalSetupRequested || (preferences.verticalCompatibilityEnabled && !preferences.isEnabled)
         let requiresIM: Bool = engineStorage.withLock { bundle in
+            if verticalNeedsRaw { return true }
             let activeMode = bundle.engine.calibration?.attributionMode
             let savedMode = (bundle.engine.preferences.isEnabled || bundle.engine.preferences.verticalCompatibilityEnabled)
                 ? bundle.engine.preferences.autoRebindCalibration?.attributionMode : nil
@@ -694,6 +821,12 @@ public final class WheelSeeController: ObservableObject {
         // can still be declined before starting a direct-sender calibration.
         let capturePermissionLost = !perms.accessibilityGranted
             || (before.inputMonitoringGranted && !perms.inputMonitoringGranted)
+        let setupPID = engineStorage.withLock { $0.verticalSetupAccumulator?.verifiedPID }
+        if verticalSetupCapturing && (!perms.accessibilityGranted || !perms.inputMonitoringGranted
+            || !perms.inputMonitoringReady || detected.optionsPlusPIDs.count != 1
+            || detected.optionsPlusPIDs.first != setupPID || detected.presence.openLogiCount != 0) {
+            stopVerticalSetup(keepRequested: true, message: "Mouse access or driver changed. Recheck before trying again.")
+        }
         if capturePermissionLost && (calibrationProgress.isCapturing || calibrationProgress.attributionReady) {
             scrollTap?.stop()
             scrollTap = nil
@@ -739,12 +872,13 @@ public final class WheelSeeController: ObservableObject {
             }
         }
         if suspended {
+            if verticalSetupCapturing { stopVerticalSetup(keepRequested: false, message: "") }
             scrollTap?.stop()
             scrollTap = nil
             syncPublishedState()
             return
         }
-        let compatibilityPID = preferences.autoRebindCalibration?.attributionMode == .hidppThumbWheelCorrelation && perms.isReadyForActiveTap
+        let compatibilityPID = (preferences.verticalCompatibilityProfile != nil || preferences.autoRebindCalibration?.attributionMode == .hidppThumbWheelCorrelation) && perms.isReadyForActiveTap
             ? Self.resolveUniqueVerifiedOptionsPlusAgentPID() : nil
         engineStorage.withLock { $0.engine.updateVerticalDriverPID(compatibilityPID, currentOSVersion: NativeZoomAdapter.currentOSVersionString) }
         if !before.isReadyForActiveTap && perms.isReadyForActiveTap {
@@ -756,7 +890,8 @@ public final class WheelSeeController: ObservableObject {
         if !perms.isReadyForActiveTap && !calibrationProgress.isCapturing {
             scrollTap?.stop()
             scrollTap = nil
-        } else if perms.isReadyForActiveTap && !calibrationProgress.isCapturing && preferencesBeforeCalibration == nil {
+        } else if perms.isReadyForActiveTap && !calibrationProgress.isCapturing
+                  && !verticalSetupCapturing && preferencesBeforeCalibration == nil {
             let healthy = anyRouteReady && (scrollTap?.isRunning ?? false)
             if !healthy { attemptSafeRecoveryIfEligible() }
             if !anyRouteReady && scrollTap?.isRunning == true {
@@ -863,6 +998,20 @@ public final class WheelSeeController: ObservableObject {
                 return decision
             },
             diagnosticObserver: { [weak self] snapshot in
+                let verticalCounts = storage.withLock { bundle -> (Int, Int, UInt64)? in
+                    guard var acc = bundle.verticalSetupAccumulator else { return nil }
+                    acc.observe(snapshot, raw: bundle.engine.hidBuffer.snapshotChronological())
+                    bundle.verticalSetupAccumulator = acc
+                    return (acc.positive, acc.negative, bundle.calibrationGeneration)
+                }
+                if let verticalCounts {
+                    Task { @MainActor [weak self] in
+                        guard let self, self.verticalSetupCapturing,
+                              storage.withLock({ $0.calibrationGeneration == verticalCounts.2 }) else { return }
+                        self.verticalSetupPositive = verticalCounts.0
+                        self.verticalSetupNegative = verticalCounts.1
+                    }
+                }
                 let updatedCounts: (direct: Int, hid: Int, ambiguous: Int, ready: Bool, generation: UInt64)? = storage.withLock { bundle in
                     guard var acc = bundle.calibrationAccumulator else { return nil }
                     let recentHID = bundle.engine.hidBuffer.snapshotChronological()
@@ -932,6 +1081,13 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func handleDevicesChanged(_ devices: [DeviceFingerprint]) {
+        if verticalSetupCapturing {
+            let setupDevice = engineStorage.withLock { $0.verticalSetupAccumulator?.device }
+            if devices.filter({ VerticalCompatibilityProfile.isEligible($0) }).count != 1
+                || !devices.contains(where: { $0 == setupDevice }) {
+                stopVerticalSetup(keepRequested: true, message: "Mouse changed during setup. Retry.")
+            }
+        }
         verticalGeometry.invalidate()
         engineStorage.withLock { bundle in
             bundle.lastObservedCalibration = nil
@@ -974,7 +1130,7 @@ public final class WheelSeeController: ObservableObject {
         if anyRouteReady && preferencesBeforeCalibration == nil && (rebound || scrollTap == nil || !(scrollTap?.isRunning ?? false)) {
             ensureScrollTapRunning(mode: .active)
             preferencesStore.save(preferences)
-        } else if !anyRouteReady && !calibrationProgress.isCapturing {
+        } else if !anyRouteReady && !calibrationProgress.isCapturing && !verticalSetupCapturing {
             scrollTap?.stop()
             scrollTap = nil
         }
@@ -982,6 +1138,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func handleInvalidation(_ reason: InvalidationReason) {
+        if verticalSetupCapturing { stopVerticalSetup(keepRequested: false, message: "") }
         verticalGeometry.invalidate()
         recoveryTask?.cancel()
         recoveryTask = nil
@@ -1029,7 +1186,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func scheduleRecoveryIfNeeded() {
-        guard recoveryTask == nil, (preferences.isEnabled || preferences.verticalCompatibilityEnabled), preferences.autoRebindCalibration != nil,
+        guard recoveryTask == nil, (preferences.isEnabled || preferences.verticalCompatibilityEnabled), (preferences.autoRebindCalibration != nil || preferences.verticalCompatibilityProfile != nil),
               !anyRouteReady, preferencesBeforeCalibration == nil,
               !engineStorage.withLock({ $0.engine.isSuspended }) else { return }
         recoveryTask = Task { @MainActor [weak self] in
@@ -1064,7 +1221,7 @@ public final class WheelSeeController: ObservableObject {
         guard preferencesBeforeCalibration == nil else { return }
         let currentOS = NativeZoomAdapter.currentOSVersionString
         let mode = preferences.autoRebindCalibration?.attributionMode
-        let verifiedDriverPID = mode == .hidppThumbWheelCorrelation
+        let verifiedDriverPID = (mode == .hidppThumbWheelCorrelation || preferences.verticalCompatibilityProfile != nil)
             ? Self.resolveUniqueVerifiedOptionsPlusAgentPID() : nil
         let (suspended, rebound): (Bool, Bool) = engineStorage.withLock { bundle in
             guard !bundle.engine.isSuspended else {

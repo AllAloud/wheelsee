@@ -120,6 +120,73 @@ final class WheelSeeCoreTests: XCTestCase {
         return engine
     }
 
+    func testIndependentVerticalOnlyObservationRequiresActualUniqueDriverAndBothDirections() throws {
+        var acc = VerticalSetupAccumulator(device: mx4Bluetooth, verifiedPID: 1234)
+        XCTAssertTrue(VerticalCompatibilityProfile.isEligible(mx4Bluetooth))
+        func raw(_ time: UInt64, _ delta: Int64, device: UInt64? = nil) -> RawHIDWheelSample {
+            RawHIDWheelSample(timestampNs: time * 1_000_000,
+                registryEntryID: device ?? mx4Bluetooth.registryEntryID, axis: .vertical, rawDelta: delta)
+        }
+        func scroll(_ time: UInt64, _ delta: Int64, pid: Int32 = 1234,
+                    horizontal: Int64 = 0, momentum: Int64 = 0) -> ScrollEventSnapshot {
+            ScrollEventSnapshot(timestampNs: time * 1_000_000, sourceProcessID: pid,
+                isContinuous: true, momentumPhase: momentum, pointAxis1: delta, pointAxis2: horizontal)
+        }
+        acc.observe(scroll(101, 2, pid: 999), raw: [raw(100, 2)])
+        acc.observe(scroll(101, 2, horizontal: 1), raw: [raw(100, 2)])
+        acc.observe(scroll(101, 2, momentum: 2), raw: [raw(100, 2)])
+        acc.observe(scroll(101, 2), raw: [raw(100, 2), raw(100, 2, device: otherMouse.registryEntryID)])
+        XCTAssertEqual(acc.positive, 0)
+        acc.observe(scroll(101, 2), raw: [raw(100, 2)])
+        acc.observe(scroll(102, 2), raw: [raw(100, 2)])
+        XCTAssertEqual(acc.positive, 1, "one raw observation at most once")
+        acc.observe(scroll(201, 2), raw: [raw(200, 2)])
+        acc.observe(scroll(301, -2), raw: [raw(300, -2)])
+        XCTAssertNil(acc.profile(osVersionString: "test OS"))
+        acc.observe(scroll(401, -2), raw: [raw(400, -2)])
+        let profile = try XCTUnwrap(acc.profile(osVersionString: "test OS"))
+        XCTAssertTrue(acc.isReady)
+        let prefs = WheelSeePreferences(isEnabled: false, verticalCompatibilityEnabled: true,
+            verticalCompatibilityProfile: profile)
+        var engine = ZoomClassifierEngine(preferences: prefs,
+            permissions: PermissionSnapshot(accessibilityGranted: true, inputMonitoringGranted: true,
+                                            inputMonitoringRequired: true))
+        engine.registerDevice(mx4Bluetooth)
+        engine.reconcileVerifiedDriverContext(.uniquelyVerified(1234))
+        engine.updateVerticalDriverPID(1234, currentOSVersion: "test OS")
+        XCTAssertNil(engine.calibration, "no horizontal/native zoom calibration")
+        XCTAssertTrue(engine.isVerticalCompatibilityReady)
+        XCTAssertEqual(engine.operationalState, .disabled)
+        engine.recordRawHIDSample(raw(500, 2))
+        XCTAssertEqual(engine.claimVerticalCompatibilitySample(scroll(501, 2)), raw(500, 2))
+        XCTAssertFalse(engine.claimVerticalCompatibility(scroll(502, 2)))
+        engine.updateVerticalDriverPID(1234, currentOSVersion: "different OS")
+        XCTAssertFalse(engine.isVerticalCompatibilityReady)
+        engine.updateVerticalDriverPID(1234, currentOSVersion: "test OS")
+        engine.reconcileVerifiedDriverContext(.ambiguous)
+        XCTAssertFalse(engine.isVerticalCompatibilityReady)
+        engine.reconcileVerifiedDriverContext(.uniquelyVerified(1234))
+        engine.updateVerticalDriverPID(1234, currentOSVersion: "test OS")
+        engine.updatePermissions(PermissionSnapshot(accessibilityGranted: true, inputMonitoringGranted: false,
+                                                     inputMonitoringRequired: true))
+        XCTAssertFalse(engine.isVerticalCompatibilityReady)
+        let decoded = try JSONDecoder().decode(WheelSeePreferences.self, from: JSONEncoder().encode(prefs))
+        XCTAssertEqual(decoded.verticalCompatibilityProfile, profile)
+    }
+
+    func testVerticalOnlyObservationRejectsSharedReceiverOrUnqualifiedMouse() {
+        let receiver = DeviceFingerprint(registryEntryID: 900,
+            vendorID: 0x046D, productID: 1, locationID: 1, productName: "Bolt Receiver",
+            manufacturer: "Logitech", transportRaw: "USB", supportsHorizontalWheel: true,
+            isBuiltInOrTrackpad: false)
+        XCTAssertFalse(VerticalCompatibilityProfile.isEligible(receiver))
+        var acc = VerticalSetupAccumulator(device: receiver, verifiedPID: 1234)
+        acc.observe(ScrollEventSnapshot(timestampNs: 101_000_000, sourceProcessID: 1234, pointAxis1: 2),
+            raw: [RawHIDWheelSample(timestampNs: 100_000_000, registryEntryID: 900, axis: .vertical, rawDelta: 2)])
+        XCTAssertEqual(acc.positive, 0)
+        XCTAssertNil(acc.profile(osVersionString: "test OS"))
+    }
+
     func testVerifiedProfilesSwitchOnlyAfterDriverEpochAndRetireRawEvidence() throws {
         var engine = makeOptionsPlusEngineForScrollSequence()
         let options = try XCTUnwrap(engine.calibration)

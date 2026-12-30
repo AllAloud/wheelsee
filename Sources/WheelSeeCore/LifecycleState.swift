@@ -175,6 +175,7 @@ public enum ZoomPostDestination: String, Codable, Sendable, CaseIterable, Equata
 public struct WheelSeePreferences: Codable, Sendable, Equatable {
     public var isEnabled: Bool
     public var verticalCompatibilityEnabled: Bool
+    public var verticalCompatibilityProfile: VerticalCompatibilityProfile?
     public var direction: ZoomDirection
     public var sensitivity: Double
     public var launchAtLogin: Bool
@@ -190,6 +191,7 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
     public init(
         isEnabled: Bool = false,
         verticalCompatibilityEnabled: Bool = false,
+        verticalCompatibilityProfile: VerticalCompatibilityProfile? = nil,
         direction: ZoomDirection = .normal,
         sensitivity: Double = 1.0,
         launchAtLogin: Bool = false,
@@ -201,6 +203,7 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
     ) {
         self.isEnabled = isEnabled
         self.verticalCompatibilityEnabled = verticalCompatibilityEnabled
+        self.verticalCompatibilityProfile = verticalCompatibilityProfile
         self.direction = direction
         self.sensitivity = DeltaNormalizer.clampSensitivity(sensitivity)
         self.launchAtLogin = launchAtLogin
@@ -214,6 +217,7 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case isEnabled
         case verticalCompatibilityEnabled
+        case verticalCompatibilityProfile
         case direction
         case sensitivity
         case launchAtLogin
@@ -228,6 +232,7 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
         self.verticalCompatibilityEnabled = try c.decodeIfPresent(Bool.self, forKey: .verticalCompatibilityEnabled) ?? false
+        self.verticalCompatibilityProfile = try? c.decodeIfPresent(VerticalCompatibilityProfile.self, forKey: .verticalCompatibilityProfile)
         self.direction = try c.decodeIfPresent(ZoomDirection.self, forKey: .direction) ?? .normal
         let rawSens = try c.decodeIfPresent(Double.self, forKey: .sensitivity) ?? 1.0
         self.sensitivity = DeltaNormalizer.clampSensitivity(rawSens)

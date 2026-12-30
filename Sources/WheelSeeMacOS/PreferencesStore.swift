@@ -29,6 +29,7 @@ public final class PreferencesStore: Sendable {
         return WheelSeePreferences(
             isEnabled: decoded.isEnabled,
             verticalCompatibilityEnabled: decoded.verticalCompatibilityEnabled,
+            verticalCompatibilityProfile: decoded.verticalCompatibilityProfile,
             direction: decoded.direction,
             sensitivity: decoded.sensitivity,
             launchAtLogin: decoded.launchAtLogin,

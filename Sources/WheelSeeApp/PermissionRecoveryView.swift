@@ -18,7 +18,7 @@ struct PermissionRecoveryControls: View {
                 }.buttonStyle(.borderedProminent)
                 .accessibilityHint("Requests access and opens Accessibility in System Settings.")
             }
-            if controller.permissions.missingRequiredInputMonitoring {
+            if controller.permissions.missingRequiredInputMonitoring || controller.needsVerticalAccess {
                 Button { controller.repairInputMonitoring() } label: {
                     Label("Allow Input Monitoring", systemImage: "computermouse.fill")
                 }.buttonStyle(.borderedProminent)
@@ -31,7 +31,7 @@ struct PermissionRecoveryControls: View {
                     Text("Mouse-device access is granted, but scroll-event access is not confirmed.").font(.caption)
                 }
             }
-            if controller.permissions.missingAccessibility || controller.permissions.missingRequiredInputMonitoring {
+            if controller.permissions.missingAccessibility || controller.permissions.missingRequiredInputMonitoring || controller.needsVerticalAccess {
                 Text("Already switched on? macOS may still recognise an older build. In the relevant Privacy & Security list, turn WheelSee off and on again. If necessary, remove the old entry and add the current WheelSee.app yourself. Quit and reopen if macOS asks. Your calibration is kept.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }

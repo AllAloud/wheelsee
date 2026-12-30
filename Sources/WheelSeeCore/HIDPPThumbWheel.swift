@@ -455,12 +455,12 @@ public struct HIDPPThumbWheelGestureTracker: Sendable, Equatable {
     /// within `silenceWindowNs` of `eventTimestampNs`.
     public func hasConcurrentOtherDeviceActivity(
         excludingRegistryID: UInt64,
-        excludingDeviceIndex: UInt8,
+        excludingDeviceIndex: UInt8?,
         at eventTimestampNs: UInt64,
         silenceWindowNs: UInt64
     ) -> Bool {
         for entry in states {
-            if entry.registryEntryID == excludingRegistryID && entry.deviceIndex == excludingDeviceIndex {
+            if entry.registryEntryID == excludingRegistryID && (excludingDeviceIndex == nil || entry.deviceIndex == excludingDeviceIndex) {
                 continue
             }
             guard entry.lastRotationTimestampNs != 0 else { continue }

@@ -259,6 +259,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         preferences = WheelSeePreferences(
             isEnabled: updated.isEnabled,
             verticalCompatibilityEnabled: updated.verticalCompatibilityEnabled,
+            verticalCompatibilityProfile: updated.verticalCompatibilityProfile,
             direction: updated.direction,
             sensitivity: updated.sensitivity,
             launchAtLogin: updated.launchAtLogin,
@@ -347,6 +348,11 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
     public mutating func reconcileVerifiedDriverContext(_ context: VerifiedDriverContext) {
         let epochChanged = context != verifiedDriverContext
         verifiedDriverContext = context
+        if epochChanged && preferences.verticalCompatibilityProfile != nil {
+            hidBuffer.clear()
+            hidppTracker.clear()
+            verticalDriverPID = nil
+        }
         guard let current = preferences.autoRebindCalibration,
               preferences.verifiedProfiles.contains(where: { $0.attributionMode == .hidppThumbWheelCorrelation })
                 || current.attributionMode == .hidppThumbWheelCorrelation else { return }
@@ -494,6 +500,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             operationalState = .disabled
         case .userChangedDevice:
             preferences.verticalCompatibilityEnabled = false
+            preferences.verticalCompatibilityProfile = nil
             calibration = nil
             preferences.autoRebindCalibration = nil
             preferences.verifiedProfiles = []
@@ -633,7 +640,8 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
     /// HID++ selected receiver and freshly verified unique Options+ agent qualify.
     public mutating func updateVerticalDriverPID(_ pid: Int32?, currentOSVersion: String? = nil) {
         let verified: Int32?
-        if let currentOSVersion, let savedOS = preferences.autoRebindCalibration?.osVersionString,
+        if let currentOSVersion,
+           let savedOS = preferences.verticalCompatibilityProfile?.osVersionString ?? preferences.autoRebindCalibration?.osVersionString,
            currentOSVersion != savedOS {
             verified = nil
         } else { verified = pid }
@@ -648,8 +656,16 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
               !isSuspended,
               permissions.accessibilityGranted, permissions.inputMonitoringGranted,
               permissions.inputMonitoringReady,
-              let pid = verticalDriverPID, pid > 0,
-              let saved = preferences.autoRebindCalibration,
+              let pid = verticalDriverPID, pid > 0 else { return nil }
+        if let independent = preferences.verticalCompatibilityProfile {
+            let candidates = connectedDevices.values.filter { independent.matches($0) }
+            guard candidates.count == 1,
+                  connectedDevices.values.filter({ $0.vendorID == independent.vendorID
+                    && $0.productID == independent.productID && $0.transport == independent.transport
+                    && !$0.isBuiltInOrTrackpad }).count == 1 else { return nil }
+            return candidates.first?.registryEntryID
+        }
+        guard let saved = preferences.autoRebindCalibration,
               saved.attributionMode == .hidppThumbWheelCorrelation,
               saved.nativeZoomVerified else { return nil }
         var match: UInt64?
@@ -685,7 +701,8 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
 
     public mutating func claimVerticalCompatibilitySample(_ snapshot: ScrollEventSnapshot) -> RawHIDWheelSample? {
         guard let pid = verticalDriverPID, snapshot.sourceProcessID == pid,
-              let target = verticalRegistryID, let slot = preferences.autoRebindCalibration?.hidppDeviceIndex,
+              let target = verticalRegistryID,
+              preferences.verticalCompatibilityProfile != nil || preferences.autoRebindCalibration?.hidppDeviceIndex != nil,
               snapshot.senderID == 0 || connectedDevices[target]?.senderRegistryIDs.contains(snapshot.senderID) == true,
               snapshot.userData != WheelSeeEventConstants.originMarker,
               snapshot.eventTypeField55 != WheelSeeEventConstants.nativeZoomEventType,
@@ -697,7 +714,8 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
               !hidBuffer.hasConcurrentOtherDeviceActivity(excluding: target, at: snapshot.timestampNs,
                   silenceWindowNs: otherDeviceSilenceWindowNs),
               !hidppTracker.hasConcurrentOtherDeviceActivity(excludingRegistryID: target,
-                  excludingDeviceIndex: slot, at: snapshot.timestampNs,
+                  excludingDeviceIndex: preferences.verticalCompatibilityProfile != nil
+                      ? nil : preferences.autoRebindCalibration?.hidppDeviceIndex, at: snapshot.timestampNs,
                   silenceWindowNs: otherDeviceSilenceWindowNs) else { return nil }
         return hidBuffer.consumeMatchingSample(targetRegistryID: target, axis: .vertical,
             at: snapshot.timestampNs, maxAgeNs: hidCorrelationWindowNs)
