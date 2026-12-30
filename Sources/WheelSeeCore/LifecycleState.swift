@@ -184,6 +184,8 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
     /// Previously attended-calibrated mouse (no serial numbers) eligible for safe automatic
     /// rebinding after USB/Bluetooth reconnect, sleep/wake, or app relaunch when uniquely connected.
     public var autoRebindCalibration: SelectedDeviceCalibration?
+    /// Other attended, durable modes of the same selected physical profile.
+    public var verifiedProfiles: [SelectedDeviceCalibration]
 
     public init(
         isEnabled: Bool = false,
@@ -194,7 +196,8 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         selectedDeviceKey: String? = nil,
         selectedDeviceDisplayName: String? = nil,
         postDestination: ZoomPostDestination = .session,
-        autoRebindCalibration: SelectedDeviceCalibration? = nil
+        autoRebindCalibration: SelectedDeviceCalibration? = nil,
+        verifiedProfiles: [SelectedDeviceCalibration] = []
     ) {
         self.isEnabled = isEnabled
         self.verticalCompatibilityEnabled = verticalCompatibilityEnabled
@@ -205,6 +208,7 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         self.selectedDeviceDisplayName = selectedDeviceDisplayName
         self.postDestination = postDestination
         self.autoRebindCalibration = autoRebindCalibration
+        self.verifiedProfiles = VerifiedProfileResolver.admittedProfiles(primary: autoRebindCalibration, profiles: verifiedProfiles)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -217,6 +221,7 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         case selectedDeviceDisplayName
         case postDestination
         case autoRebindCalibration
+        case verifiedProfiles
     }
 
     public init(from decoder: Decoder) throws {
@@ -231,6 +236,8 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         self.selectedDeviceDisplayName = try c.decodeIfPresent(String.self, forKey: .selectedDeviceDisplayName)
         self.postDestination = try c.decodeIfPresent(ZoomPostDestination.self, forKey: .postDestination) ?? .session
         self.autoRebindCalibration = try? c.decodeIfPresent(SelectedDeviceCalibration.self, forKey: .autoRebindCalibration)
+        let profiles = (try? c.decodeIfPresent([SelectedDeviceCalibration].self, forKey: .verifiedProfiles)) ?? []
+        self.verifiedProfiles = VerifiedProfileResolver.admittedProfiles(primary: self.autoRebindCalibration, profiles: profiles)
     }
 }
 

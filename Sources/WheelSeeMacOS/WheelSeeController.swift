@@ -657,6 +657,13 @@ public final class WheelSeeController: ObservableObject {
     /// permissions or retry a previously failed granted-but-unavailable monitor.
     public func refreshPermissions(userInitiated: Bool = false) {
         let before = permissions
+        if preferencesBeforeCalibration == nil,
+           preferences.autoRebindCalibration?.attributionMode == .hidppThumbWheelCorrelation
+            || preferences.verifiedProfiles.contains(where: { $0.attributionMode == .hidppThumbWheelCorrelation }) {
+            let context = VerifiedDriverContext(verifiedPIDs: Self.resolveVerifiedOptionsPlusAgentPIDs())
+            engineStorage.withLock { $0.engine.reconcileVerifiedDriverContext(context) }
+            syncPublishedState()
+        }
         let requiresIM: Bool = engineStorage.withLock { bundle in
             let activeMode = bundle.engine.calibration?.attributionMode
             let savedMode = (bundle.engine.preferences.isEnabled || bundle.engine.preferences.verticalCompatibilityEnabled)

@@ -35,7 +35,8 @@ public final class PreferencesStore: Sendable {
             selectedDeviceKey: decoded.selectedDeviceKey,
             selectedDeviceDisplayName: decoded.selectedDeviceDisplayName,
             postDestination: decoded.postDestination,
-            autoRebindCalibration: decoded.autoRebindCalibration?.persistedProfile()
+            autoRebindCalibration: decoded.autoRebindCalibration?.persistedProfile(),
+            verifiedProfiles: decoded.verifiedProfiles
         )
     }
 
@@ -48,6 +49,7 @@ public final class PreferencesStore: Sendable {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             var durable = preferences
             durable.autoRebindCalibration = preferences.autoRebindCalibration?.persistedProfile()
+            durable.verifiedProfiles = VerifiedProfileResolver.admittedProfiles(primary: durable.autoRebindCalibration, profiles: preferences.verifiedProfiles)
             let data = try encoder.encode(durable)
             try data.write(to: fileURL, options: [.atomic])
             return true

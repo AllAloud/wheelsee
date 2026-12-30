@@ -265,10 +265,13 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             selectedDeviceKey: updated.selectedDeviceKey,
             selectedDeviceDisplayName: updated.selectedDeviceDisplayName,
             postDestination: updated.postDestination,
-            autoRebindCalibration: updated.autoRebindCalibration
+            autoRebindCalibration: updated.autoRebindCalibration,
+            verifiedProfiles: updated.verifiedProfiles
         )
         if postDestinationChanged {
             invalidate(reason: .nativeRouteChanged)
+        } else if deviceChanged {
+            invalidate(reason: .userChangedDevice)
         } else if !updated.isEnabled && wasEnabled {
             normalizer.reset()
             hidBuffer.clear()
@@ -276,8 +279,6 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             lastDirectHorizontalEmitNs = 0
             lastSyntheticHorizontalEmitNs = 0
             recomputeOperationalState()
-        } else if deviceChanged {
-            invalidate(reason: .userChangedDevice)
         } else {
             normalizer.reset()
             recomputeOperationalState()
@@ -337,6 +338,24 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         }
     }
 
+    private var verifiedDriverContext: VerifiedDriverContext = .unknown
+
+    /// Called off the tap, before selecting permissions and rebind policy.
+    /// A changed driver epoch immediately discards all live route evidence.
+    /// No profile switch itself activates a route; existing event attribution
+    /// must still independently pass on a newly rebound profile.
+    public mutating func reconcileVerifiedDriverContext(_ context: VerifiedDriverContext) {
+        let epochChanged = context != verifiedDriverContext
+        verifiedDriverContext = context
+        guard let current = preferences.autoRebindCalibration,
+              preferences.verifiedProfiles.contains(where: { $0.attributionMode == .hidppThumbWheelCorrelation })
+                || current.attributionMode == .hidppThumbWheelCorrelation else { return }
+        let preferred = VerifiedProfileResolver.choose(primary: current, profiles: preferences.verifiedProfiles, driver: context)
+        guard epochChanged || (preferred != current.persistedProfile() && calibration != nil) else { return }
+        invalidate(reason: .driverOrTopologyChanged)
+        if let preferred { preferences.autoRebindCalibration = preferred }
+    }
+
     public mutating func applyCalibration(_ newCalibration: SelectedDeviceCalibration) {
         guard connectedDevices[newCalibration.registryEntryID] != nil else {
             calibration = nil
@@ -347,8 +366,11 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         calibration = newCalibration
         preferences.selectedDeviceKey = newCalibration.localSelectionKey
         preferences.selectedDeviceDisplayName = newCalibration.displayName
+        let previousProfiles = preferences.verifiedProfiles
         preferences.autoRebindCalibration = newCalibration.supportsAutomaticRebind
             ? newCalibration.persistedProfile() : nil
+        preferences.verifiedProfiles = VerifiedProfileResolver.admittedProfiles(
+            primary: preferences.autoRebindCalibration, profiles: previousProfiles)
         normalizer.reset()
         hidBuffer.clear()
         hidppTracker.clear()
@@ -383,6 +405,11 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             return false
         }
 
+        if verifiedDriverContext != .unknown,
+           VerifiedProfileResolver.choose(primary: saved, profiles: preferences.verifiedProfiles,
+                                          driver: verifiedDriverContext) != saved.persistedProfile() {
+            return false
+        }
         var resolvedDriverPID: Int32? = nil
         switch saved.attributionMode {
         case .directSenderID:
@@ -469,6 +496,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             preferences.verticalCompatibilityEnabled = false
             calibration = nil
             preferences.autoRebindCalibration = nil
+            preferences.verifiedProfiles = []
             recomputeOperationalState()
         case .deviceDisconnected:
             let name = calibration?.displayName ?? preferences.selectedDeviceDisplayName ?? "Selected mouse"
@@ -506,10 +534,12 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             preferences.isEnabled = false
             calibration = nil
             preferences.autoRebindCalibration = nil
+            preferences.verifiedProfiles = []
             recomputeOperationalState()
         case .nativeRouteFailed:
             preferences.isEnabled = false
             preferences.autoRebindCalibration = nil
+            preferences.verifiedProfiles = []
             if let existing = calibration {
                 calibration = SelectedDeviceCalibration(
                     registryEntryID: existing.registryEntryID,

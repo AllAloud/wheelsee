@@ -120,6 +120,71 @@ final class WheelSeeCoreTests: XCTestCase {
         return engine
     }
 
+    func testVerifiedProfilesSwitchOnlyAfterDriverEpochAndRetireRawEvidence() throws {
+        var engine = makeOptionsPlusEngineForScrollSequence()
+        let options = try XCTUnwrap(engine.calibration)
+        let direct = SelectedDeviceCalibration(registryEntryID: options.registryEntryID,
+            senderRegistryIDs: options.senderRegistryIDs, localSelectionKey: options.localSelectionKey,
+            vendorID: options.vendorID, productID: options.productID, locationID: options.locationID,
+            displayName: options.displayName, transport: options.transport,
+            attributionMode: .directSenderID, nativeZoomVerified: true, calibratedAtUptimeNs: 10,
+            postDestination: options.postDestination, osVersionString: options.osVersionString)
+        engine.applyCalibration(direct)
+        XCTAssertEqual(engine.preferences.verifiedProfiles.count, 2)
+        engine.reconcileVerifiedDriverContext(.absent)
+        XCTAssertNil(engine.calibration)
+        XCTAssertTrue(engine.tryAutoRebind(nowUptimeNs: 20))
+        XCTAssertEqual(engine.calibration?.attributionMode, .directSenderID)
+        engine.recordHIDPPThumbWheelSample(thumbReport(100, 4, .began))
+        engine.reconcileVerifiedDriverContext(.uniquelyVerified(1234))
+        XCTAssertNil(engine.calibration)
+        XCTAssertTrue(engine.tryAutoRebind(nowUptimeNs: 101_000_000, verifiedDriverPID: 1234))
+        XCTAssertEqual(engine.calibration?.attributionMode, .hidppThumbWheelCorrelation)
+        if case .emitNativeZoom = engine.classify(syntheticThumb(105, phase: 1)) {
+            XCTFail("stale report survived profile change")
+        }
+        engine.reconcileVerifiedDriverContext(.uniquelyVerified(5678))
+        XCTAssertNil(engine.calibration)
+        XCTAssertTrue(engine.tryAutoRebind(nowUptimeNs: 110_000_000, verifiedDriverPID: 5678))
+        XCTAssertEqual(engine.calibration?.verifiedDriverPID, 5678)
+        XCTAssertEqual(engine.classify(syntheticThumb(111, phase: 1, pid: 1234)),
+                       .passThrough(.hidCorrelationSourceProcessMismatch))
+        engine.reconcileVerifiedDriverContext(.ambiguous)
+        XCTAssertNil(engine.calibration)
+        XCTAssertFalse(engine.tryAutoRebind(nowUptimeNs: 115_000_000, verifiedDriverPID: 5678))
+        XCTAssertTrue(engine.preferences.isEnabled, "keep user intent")
+        engine.reconcileVerifiedDriverContext(.absent)
+        XCTAssertTrue(engine.tryAutoRebind(nowUptimeNs: 120_000_000))
+        XCTAssertEqual(engine.calibration?.attributionMode, .directSenderID)
+        engine.updatePermissions(PermissionSnapshot(accessibilityGranted: false, inputMonitoringGranted: false))
+        XCTAssertNil(engine.calibration)
+        XCTAssertFalse(engine.tryAutoRebind(nowUptimeNs: 125_000_000))
+        var prefs = engine.preferences
+        prefs.isEnabled = false
+        prefs.selectedDeviceKey = otherMouse.localSelectionKey
+        engine.updatePreferences(prefs)
+        XCTAssertNil(engine.preferences.autoRebindCalibration)
+        XCTAssertTrue(engine.preferences.verifiedProfiles.isEmpty)
+    }
+
+    func testVerifiedResolverDoesNotInventDirectOrUnrelatedProfiles() throws {
+        let engine = makeOptionsPlusEngineForScrollSequence()
+        let options = try XCTUnwrap(engine.preferences.autoRebindCalibration)
+        XCTAssertNil(VerifiedProfileResolver.choose(primary: options, profiles: [], driver: .absent))
+        XCTAssertNil(VerifiedProfileResolver.choose(primary: options, profiles: [], driver: .ambiguous))
+        let direct = try XCTUnwrap(makeActiveEngine().preferences.autoRebindCalibration)
+        XCTAssertNotNil(VerifiedProfileResolver.choose(primary: direct, profiles: [], driver: .ambiguous))
+        let other = SelectedDeviceCalibration(registryEntryID: otherMouse.registryEntryID,
+            localSelectionKey: otherMouse.localSelectionKey, vendorID: otherMouse.vendorID,
+            productID: otherMouse.productID, locationID: otherMouse.locationID, displayName: otherMouse.displayName,
+            transport: otherMouse.transport, attributionMode: .directSenderID,
+            nativeZoomVerified: true, calibratedAtUptimeNs: 1)
+        XCTAssertNil(VerifiedProfileResolver.choose(primary: options, profiles: [other], driver: .absent))
+        XCTAssertEqual(VerifiedDriverContext(verifiedPIDs: []), .absent)
+        XCTAssertEqual(VerifiedDriverContext(verifiedPIDs: [1234, 5678]), .ambiguous)
+        XCTAssertEqual(VerifiedDriverContext(verifiedPIDs: [1234]), .uniquelyVerified(1234))
+    }
+
     private func thumbReport(_ time: UInt64, _ delta: Int16, _ state: HIDPPThumbWheelGestureState) -> HIDPPThumbWheelSample {
         HIDPPThumbWheelSample(timestampNs: time * 1_000_000,
                               registryEntryID: mx4Bluetooth.registryEntryID,
