@@ -98,8 +98,8 @@ ad1="$(get_dr "$work/adhoc1.app")"; ad2="$(get_dr "$work/adhoc2.app")"
 # Some macOS versions emit "designated => cdhash ..." only for explicit
 # requirements; use the actual observed CDHash as the equivalent ad-hoc
 # binding when no textual designated requirement can be extracted.
-if [[ -z "$ad1" ]]; then ad1="cdhash H"$(get_cdhash "$work/adhoc1.app")""; fi
-if [[ -z "$ad2" ]]; then ad2="cdhash H"$(get_cdhash "$work/adhoc2.app")""; fi
+if [[ -z "$ad1" ]]; then ad1=$(printf 'cdhash H"%s"' "$(get_cdhash "$work/adhoc1.app")"); fi
+if [[ -z "$ad2" ]]; then ad2=$(printf 'cdhash H"%s"' "$(get_cdhash "$work/adhoc2.app")"); fi
 echo "ADHOC_MATCH_REQUIREMENT $ad1"
 [[ "$(get_cdhash "$work/adhoc1.app")" != "$(get_cdhash "$work/adhoc2.app")" ]]
 check_req adhoc_self "$work/adhoc1.app" "$ad1"
