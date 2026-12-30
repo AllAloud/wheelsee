@@ -127,6 +127,7 @@ public final class WheelSeeController: ObservableObject {
     private var inputMonitorRecovery = InputMonitorRecoveryPolicy()
     private var scrollTap: ScrollEventTap?
     private var permissionTimer: Timer?
+    private var isTerminating = false
     private var wakeRecoveryTask: Task<Void, Never>?
     private var preferencesBeforeCalibration: WheelSeePreferences?
     private var recoveryTask: Task<Void, Never>?
@@ -178,7 +179,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     public func startServices() {
-        guard checkRunningExecutable() else { return }
+        guard !isTerminating, checkRunningExecutable() else { return }
         if executableWatcher == nil {
             executableWatcher = executableGuard?.makeWatcher { [weak self] in
                 Task { @MainActor [weak self] in _ = self?.checkRunningExecutable() }
@@ -278,6 +279,8 @@ public final class WheelSeeController: ObservableObject {
 
     /// Also called for updater/system-initiated termination. Never touches TCC.
     public func prepareForTermination() {
+        guard !isTerminating else { return }
+        isTerminating = true
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
         recoveryTask?.cancel()
@@ -805,7 +808,7 @@ public final class WheelSeeController: ObservableObject {
     /// Read-only checks run on lifecycle/timer; only explicit UI actions request
     /// permissions or retry a previously failed granted-but-unavailable monitor.
     public func refreshPermissions(userInitiated: Bool = false) {
-        guard checkRunningExecutable() else { return }
+        guard !isTerminating, checkRunningExecutable() else { return }
         let before = permissions
         let detected = Self.detectKnownDriverPresence()
         if driverPresence != detected.presence { driverPresence = detected.presence }
@@ -970,7 +973,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func ensureScrollTapRunning(mode: ScrollEventTap.Mode) {
-        guard checkRunningExecutable() else { return }
+        guard !isTerminating, checkRunningExecutable() else { return }
         if let existing = scrollTap, existing.isRunning, existing.mode == mode {
             return
         }
@@ -1117,6 +1120,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func handleDevicesChanged(_ devices: [DeviceFingerprint]) {
+        guard !isTerminating else { return }
         guard !executableReplaced else { return }
         if verticalSetupCapturing {
             let setupDevice = engineStorage.withLock { $0.verticalSetupAccumulator?.device }
@@ -1175,6 +1179,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func handleInvalidation(_ reason: InvalidationReason) {
+        guard !isTerminating else { return }
         if verticalSetupCapturing { stopVerticalSetup(keepRequested: false, message: "") }
         verticalGeometry.invalidate()
         recoveryTask?.cancel()
@@ -1223,7 +1228,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func scheduleRecoveryIfNeeded() {
-        guard recoveryTask == nil, (preferences.isEnabled || preferences.verticalCompatibilityEnabled), (preferences.autoRebindCalibration != nil || preferences.verticalCompatibilityProfile != nil),
+        guard !isTerminating, recoveryTask == nil, (preferences.isEnabled || preferences.verticalCompatibilityEnabled), (preferences.autoRebindCalibration != nil || preferences.verticalCompatibilityProfile != nil),
               !anyRouteReady, preferencesBeforeCalibration == nil,
               !engineStorage.withLock({ $0.engine.isSuspended }) else { return }
         recoveryTask = Task { @MainActor [weak self] in
@@ -1255,7 +1260,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func attemptSafeRecoveryIfEligible() {
-        guard !executableReplaced, preferencesBeforeCalibration == nil else { return }
+        guard !isTerminating, !executableReplaced, preferencesBeforeCalibration == nil else { return }
         let currentOS = NativeZoomAdapter.currentOSVersionString
         let mode = preferences.autoRebindCalibration?.attributionMode
         let verifiedDriverPID = (mode == .hidppThumbWheelCorrelation || preferences.verticalCompatibilityProfile != nil)
@@ -1345,7 +1350,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func pollHealthAndPermissions() {
-        guard checkRunningExecutable() else { return }
+        guard !isTerminating, checkRunningExecutable() else { return }
         let before = preferences.autoRebindCalibration
         revalidateDriverAndRecover()
         if let tap = scrollTap, tap.recordedEventCount != latencySummary.totalRecorded {

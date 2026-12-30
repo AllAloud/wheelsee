@@ -100,7 +100,11 @@ plutil -lint "$CONTENTS/Info.plist"
 
 echo "== Inspecting dynamic library closure (Apple frameworks and admitted Sparkle only) =="
 otool -L "$MACOS_DIR/WheelSee"
-if otool -L "$MACOS_DIR/WheelSee" | tail -n +2 | grep -Ev '^[[:space:]]*(/System/Library/|/usr/lib/|@rpath/Sparkle.framework/Versions/B/Sparkle[[:space:]])' ; then
+ALLOWED_DYLIBS='^[[:space:]]*(/System/Library/|/usr/lib/)'
+if [[ "$UPDATER" == 1 ]]; then
+    ALLOWED_DYLIBS='^[[:space:]]*(/System/Library/|/usr/lib/|@rpath/Sparkle.framework/Versions/B/Sparkle[[:space:]])'
+fi
+if otool -L "$MACOS_DIR/WheelSee" | tail -n +2 | grep -Ev "$ALLOWED_DYLIBS" ; then
     echo "ERROR: Unexpected non-system dynamic library linked into WheelSee" >&2
     exit 1
 fi

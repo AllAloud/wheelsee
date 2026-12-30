@@ -68,6 +68,8 @@ final class WheelSeeUpdater: NSObject, ObservableObject {
 
 #if WHEELSEE_UPDATER
 extension WheelSeeUpdater: SPUUpdaterDelegate {
+    func feedURLString(for updater: SPUUpdater) -> String? { policy?.feedURL.absoluteString }
+
     func updater(_ updater: SPUUpdater, shouldProceedWithUpdate updateItem: SUAppcastItem,
                  updateCheck: SPUUpdateCheck) throws {
         guard updateItem.installationType == "application",
