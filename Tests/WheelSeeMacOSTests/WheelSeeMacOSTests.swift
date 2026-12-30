@@ -194,6 +194,82 @@ final class WheelSeeMacOSTests: XCTestCase {
         tap.stop()
     }
 
+    func testNativeSyntheticBackingWitnessOnlyReadsHIDPayload() throws {
+        var counts = BackingScrollProbeCounts()
+        // Native in-memory constructor only: never install a tap, post input,
+        // construct a private HID event or mutate its backing object.
+        for phase in [Int64(1), 2, 4] {
+            for delta in [Int32(-9), 9] {
+                let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                    wheelCount: 2, wheel1: 0, wheel2: delta, wheel3: 0))
+                event.location = CGPoint(x: 80, y: 40)
+                event.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+                event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
+                let before = ScrollEventTap.snapshotEvent(event, timestampNs: 42)
+                XCTAssertTrue(before.hasNonZeroHorizontalAxis)
+                let backingBefore = BackingScrollReading(event: event)
+                let copy = try XCTUnwrap(ScrollEventTap.neutralizedHorizontalPhaseEvent(event, snapshot: before))
+                let backingOriginalAfter = BackingScrollReading(event: event)
+                let backingCopyAfter = BackingScrollReading(event: copy)
+                let same = BackingScrollReading.sameBackingObject(original: event, copy: copy)
+                counts.observe(before: backingBefore, originalAfter: backingOriginalAfter,
+                               copyAfter: backingCopyAfter, sameObject: same)
+                XCTAssertEqual(ScrollEventTap.snapshotEvent(event, timestampNs: 42), before)
+                XCTAssertEqual(copy.timestamp, event.timestamp)
+                XCTAssertEqual(copy.flags, event.flags)
+                XCTAssertEqual(copy.location, event.location)
+                XCTAssertEqual(copy.getIntegerValueField(.scrollWheelEventScrollPhase), phase)
+                XCTAssertFalse(ScrollEventTap.snapshotEvent(copy, timestampNs: 42).hasNonZeroHorizontalAxis)
+                XCTAssertFalse(ScrollEventTap.snapshotEvent(copy, timestampNs: 42).hasNonZeroVerticalOrTertiaryAxis)
+            }
+        }
+        print("BACKING_WITNESS attempted=\(counts.attempted) readable=\(counts.readable) absent=\(counts.absent) unavailable=\(counts.unavailable) other_invalid=\(counts.otherTypeOrInvalid) retained_x=\(counts.retainedHorizontal) original_changed=\(counts.originalChanged) shared=\(counts.sharedObject) distinct=\(counts.distinctObject)")
+        XCTAssertEqual(counts.attempted, 6)
+        XCTAssertEqual(counts.readable + counts.absent + counts.unavailable + counts.otherTypeOrInvalid, 6)
+        XCTAssertEqual(counts.originalChanged, 0, "A public-field copy must not modify original backing data")
+        // A synthetic event with no backing is INCONCLUSIVE, never evidence
+        // that actual hardware/driver events have zero backing or deep copies.
+    }
+
+    func testBackingWitnessCountsDistinguishUnknownAndNonzero() {
+        var counts = BackingScrollProbeCounts()
+        let original = BackingScrollReading(state: .readable, x: 2)
+        counts.observe(before: original, originalAfter: original,
+            copyAfter: BackingScrollReading(state: .readable, x: 2), sameObject: true)
+        counts.observe(before: original, originalAfter: BackingScrollReading(state: .readable),
+            copyAfter: BackingScrollReading(state: .readable), sameObject: false)
+        counts.observe(before: BackingScrollReading(state: .absent), originalAfter: BackingScrollReading(state: .absent),
+            copyAfter: BackingScrollReading(state: .absent), sameObject: nil)
+        counts.observe(before: BackingScrollReading(state: .unavailable), originalAfter: BackingScrollReading(state: .unavailable),
+            copyAfter: BackingScrollReading(state: .unavailable), sameObject: nil)
+        XCTAssertEqual(counts.attempted, 4)
+        XCTAssertEqual(counts.readable, 2)
+        XCTAssertEqual(counts.retainedHorizontal, 1)
+        XCTAssertEqual(counts.originalChanged, 1)
+        XCTAssertEqual(counts.sharedObject, 1)
+        XCTAssertEqual(counts.distinctObject, 1)
+        XCTAssertEqual(counts.absent, 1)
+        XCTAssertEqual(counts.unavailable, 1)
+    }
+
+    func testRunningExecutableGuardLatchesWhenReplacedAndNeverRearms() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("synthetic-executable")
+        try Data([1, 2, 3]).write(to: url)
+        let guardState = try XCTUnwrap(RunningExecutableGuard(url: url))
+        XCTAssertTrue(guardState.isCurrent())
+        let moved = dir.appendingPathComponent("old")
+        try FileManager.default.moveItem(at: url, to: moved)
+        XCTAssertFalse(guardState.isCurrent())
+        try FileManager.default.moveItem(at: moved, to: url)
+        XCTAssertFalse(guardState.isCurrent(), "old process never rearms on replacement")
+        let current = try XCTUnwrap(RunningExecutableGuard(url: url))
+        try Data([7, 8, 9, 10]).write(to: url, options: .atomic)
+        XCTAssertFalse(current.isCurrent())
+    }
+
     func testExperimentalVerticalLocationCopyOnlyChangesLocation() throws {
         let e = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
                                      wheel1: 9, wheel2: 0, wheel3: 0))

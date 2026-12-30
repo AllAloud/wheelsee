@@ -91,3 +91,16 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ```
+
+## Read-only diagnostic and update lifecycle references (no copying)
+
+Apache-2.0 Scroll Reverser, immutable
+`1ddb2f52e85ded8f994bca7cd95979c86586a55b`:
+`MouseTap.m`, `IOKitSPI.h`, `CoreGraphicsSPI.h`, `ExecutableWatcher.m`,
+`AppDelegate.m`. Referenced only for ABI facts, separate backing scroll
+axes, and documented replaced-binary TCC behavior. Independent implementation,
+no upstream code, no HID mutation or relaunch.
+Apple IOHIDFamily public source `5fbce918205a2cbee3a7b181b5ead23f4475718a`
+(`IOHIDEventTypes.h`) and WebKit public SPI header
+`2f7f2a11688698603f8ef12421efd6e3ace72685` (`IOKitSPIIOS.h`):
+factual field offsets/type getter declaration only, no code copied.

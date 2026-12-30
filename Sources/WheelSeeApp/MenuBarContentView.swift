@@ -80,7 +80,7 @@ struct MenuBarContentView: View {
                     set: { controller.setEnabled($0) }
                 )
             )
-            .disabled(controller.verticalSetupCapturing
+            .disabled(controller.verticalSetupCapturing || controller.executableReplaced
                 || (controller.activeCalibration == nil && controller.preferences.autoRebindCalibration == nil)
                 || !controller.permissions.accessibilityGranted)
             .accessibilityHint(
@@ -95,6 +95,7 @@ struct MenuBarContentView: View {
                     get: { controller.preferences.verticalCompatibilityEnabled },
                     set: { controller.setVerticalCompatibilityEnabled($0) }
                 ))
+                .disabled(controller.executableReplaced)
                 .accessibilityHint("Optional full-screen Zoom compatibility trial. One display only; requires a verified Options+ mouse. Uses undocumented read-only geometry; preserves momentum. Off by default.")
                 if controller.preferences.verticalCompatibilityEnabled {
                     Text(controller.verticalCompatibilityActive
@@ -103,7 +104,8 @@ struct MenuBarContentView: View {
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if controller.verticalSetupRequested || (controller.verticalSetupCandidate != nil && !controller.verticalCompatibilityAvailable) {
+            if !controller.executableReplaced && (controller.verticalSetupRequested
+                || (controller.verticalSetupCandidate != nil && !controller.verticalCompatibilityAvailable)) {
                 VStack(alignment: .leading, spacing: 6) {
                     if controller.verticalSetupRequested {
                         Text(controller.verticalSetupMessage).font(.caption).fixedSize(horizontal: false, vertical: true)
@@ -237,7 +239,7 @@ struct MenuBarContentView: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(controller.verticalSetupRequested)
+            .disabled(controller.verticalSetupRequested || controller.executableReplaced)
             .accessibilityHint("Opens the attended calibration window to verify your thumbwheel and native zoom.")
         }
     }
@@ -333,6 +335,9 @@ struct MenuBarContentView: View {
                 .font(.caption2)
                 .accessibilityHint("Collects local aggregate scroll routing counts only. No personal input or device identifiers are saved.")
                 if let report = controller.routingDiagnosticsReport {
+                    Text("Backing scroll witness: \(report.backingScroll.attempted) selected copies, \(report.backingScroll.readable) readable, \(report.backingScroll.retainedHorizontal) nonzero horizontal, \(report.backingScroll.sharedObject) shared object, \(report.backingScroll.distinctObject) distinct object, \(report.backingScroll.originalChanged) original changed, \(report.backingScroll.absent) absent, \(report.backingScroll.unavailable) unavailable, \(report.backingScroll.otherTypeOrInvalid) other/invalid.")
+                        .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+
                     Text("Observed input: \(report.selectedHIDHorizontal) selected HID horizontal, \(report.selectedHIDVertical) vertical, \(report.selectedHIDPPReports) selected HID++ reports (\(report.selectedHIDPPRotations) rotations).")
                         .font(.caption2)
                         .fixedSize(horizontal: false, vertical: true)

@@ -60,6 +60,61 @@ static void ws_resolve_sender_spi_once(void) {
     });
 }
 
+/* Factual root scroll fields: Apple IOHIDFamily-701.60.2
+ * (5fbce918205a2cbee3a7b181b5ead23f4475718a), IOHIDEventTypes.h.
+ * LP64 getter ABI referenced from Apache-2.0 Scroll-Reverser
+ * 1ddb2f52e85ded8f994bca7cd95979c86586a55b IOKitSPI.h.
+ * No source copied; no setter resolved or called. */
+typedef uint32_t (*ws_hid_type_fn)(CFTypeRef);
+typedef double (*ws_hid_float_fn)(CFTypeRef, uint32_t);
+static ws_hid_type_fn g_hid_type = NULL;
+static ws_hid_float_fn g_hid_float = NULL;
+
+static void ws_resolve_backing_getters_once(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_hid_type = (ws_hid_type_fn)dlsym(RTLD_DEFAULT, "IOHIDEventGetType");
+        g_hid_float = (ws_hid_float_fn)dlsym(RTLD_DEFAULT, "IOHIDEventGetFloatValue");
+    });
+}
+
+WSBackingScrollStatus ws_spi_read_backing_scroll(CGEventRef event,
+    double *x, double *y, double *z) {
+    if (event == NULL || x == NULL || y == NULL || z == NULL) return WSBackingInvalid;
+    *x = NAN; *y = NAN; *z = NAN;
+    ws_resolve_sender_spi_once();
+    ws_resolve_backing_getters_once();
+    if (g_copy_iohid_event == NULL || g_hid_type == NULL || g_hid_float == NULL)
+        return WSBackingUnavailable;
+    CFTypeRef backing = g_copy_iohid_event(event);
+    if (backing == NULL) return WSBackingAbsent;
+    const uint32_t scrollType = 6;
+    if (g_hid_type(backing) != scrollType) {
+        CFRelease(backing);
+        return WSBackingOtherType;
+    }
+    const uint32_t base = scrollType << 16;
+    *x = g_hid_float(backing, base);
+    *y = g_hid_float(backing, base | 1u);
+    *z = g_hid_float(backing, base | 2u);
+    CFRelease(backing);
+    return isfinite(*x) && isfinite(*y) && isfinite(*z) ? WSBackingReadable : WSBackingInvalid;
+}
+
+bool ws_spi_compare_backing_identity(CGEventRef original, CGEventRef copy, bool *sameObject) {
+    if (original == NULL || copy == NULL || sameObject == NULL) return false;
+    *sameObject = false;
+    ws_resolve_sender_spi_once();
+    if (g_copy_iohid_event == NULL) return false;
+    CFTypeRef a = g_copy_iohid_event(original);
+    CFTypeRef b = g_copy_iohid_event(copy);
+    bool readable = a != NULL && b != NULL;
+    if (readable) *sameObject = a == b;
+    if (a != NULL) CFRelease(a);
+    if (b != NULL) CFRelease(b);
+    return readable;
+}
+
 int64_t ws_cgevent_get_raw_event_type(CGEventRef _Nullable event) {
     if (event == NULL) {
         return -1LL;
