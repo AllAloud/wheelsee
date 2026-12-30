@@ -78,3 +78,18 @@ read-only explicit numeric zero is required, no default inference. Apple
 [Zoom settings](https://support.apple.com/guide/mac-help/mh40579/mac)
 distinguishes full-screen, split and picture-in-picture; native validation
 of the mode preference and actual geometry on the supported hardware is pending.
+
+### Read-only Scroll Reverser backing event and upgrade reference
+
+Apache-2.0 [Scroll Reverser](https://github.com/pilotmoon/Scroll-Reverser/tree/1ddb2f52e85ded8f994bca7cd95979c86586a55b),
+immutable 1ddb2f52e85ded8f994bca7cd95979c86586a55b.
+`MouseTap.m:69–153`, `IOKitSPI.h`, `CoreGraphicsSPI.h`: factual
+getter, LP64 ABI and independent public/backing delta representations.
+`ExecutableWatcher.m`, `AppDelegate.m:439–492`: documented replaced-binary
+TCC failure and general file identity/disarm idea. No code copied, no
+private HID setter admitted, no auto-relaunch or signing bypass.
+Apple open-source
+[IOHIDEventTypes.h](https://github.com/apple-oss-distributions/IOHIDFamily/blob/5fbce918205a2cbee3a7b181b5ead23f4475718a/IOHIDFamily/IOHIDEventTypes.h)
+identifies factual root scroll field indices X/Y/Z; WebKit public
+[getter declaration](https://github.com/WebKit/WebKit/blob/2f7f2a11688698603f8ef12421efd6e3ace72685/Source/WebCore/PAL/pal/spi/ios/IOKitSPIIOS.h).
+No kernel/proprietary code imported, no runtime package dependency.

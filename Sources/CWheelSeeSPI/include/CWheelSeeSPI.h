@@ -40,6 +40,24 @@ typedef enum {
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 
+/// Optional diagnostic only: distinguish missing symbols, absent backing,
+/// non-scroll backing and finite root scroll values. Never writes HID data.
+typedef enum {
+    WSBackingUnavailable = 0,
+    WSBackingAbsent = 1,
+    WSBackingOtherType = 2,
+    WSBackingInvalid = 3,
+    WSBackingReadable = 4
+} WSBackingScrollStatus;
+WSBackingScrollStatus ws_spi_read_backing_scroll(CGEventRef _Nonnull event,
+    double * _Nonnull x, double * _Nonnull y, double * _Nonnull z);
+
+/// Compare retained backing objects while both references are alive.
+/// Returns false if either is absent or SPI unavailable. A different pointer
+/// does not prove deep-copy storage isolation.
+bool ws_spi_compare_backing_identity(CGEventRef _Nonnull original, CGEventRef _Nonnull copy,
+    bool * _Nonnull sameObject);
+
 /// Read-only optional zoom geometry, no setter; false on unavailable/failure.
 bool ws_spi_read_zoom_geometry(CGPoint * _Nonnull center, double * _Nonnull factor);
 

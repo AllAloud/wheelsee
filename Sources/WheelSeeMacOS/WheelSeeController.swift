@@ -49,17 +49,19 @@ public final class WheelSeeController: ObservableObject {
     @Published public private(set) var lastLoginItemError: String?
     @Published public private(set) var spiSelfCheckPassed: Bool
     @Published public private(set) var senderBridgeAvailable: Bool
+    @Published public private(set) var executableReplaced = false
 
     public var needsPermissionRecovery: Bool {
-        (preferences.isEnabled || preferences.verticalCompatibilityEnabled)
+        !executableReplaced && (preferences.isEnabled || preferences.verticalCompatibilityEnabled)
             && (!permissions.isAuthorizedForActiveTap || permissions.requiredMonitoringUnavailable)
     }
 
     private var anyRouteReady: Bool {
-        engineStorage.withLock { $0.engine.operationalState.isActive || $0.engine.isVerticalCompatibilityReady }
+        !executableReplaced && engineStorage.withLock { $0.engine.operationalState.isActive || $0.engine.isVerticalCompatibilityReady }
     }
 
     public var statusTitleForUI: String {
+        if executableReplaced { return "Reopen WheelSee" }
         if needsPermissionRecovery {
             return permissions.isAuthorizedForActiveTap ? "Device Monitoring Unavailable" : "Permission Required"
         }
@@ -70,6 +72,9 @@ public final class WheelSeeController: ObservableObject {
     }
 
     public var statusDescriptionForUI: String {
+        if executableReplaced {
+            return "The app changed on disk. Scroll interception stopped. Quit and reopen the current app to restore access."
+        }
         if needsPermissionRecovery {
             return permissions.isAuthorizedForActiveTap
                 ? OperationalState.monitoringUnavailable.statusDescription
@@ -90,6 +95,8 @@ public final class WheelSeeController: ObservableObject {
     private let preferencesStore: PreferencesStore
     private var zoomAdapter: NativeZoomAdapter
     private let lifecycleMonitor = SystemLifecycleMonitor()
+    private let executableGuard = RunningExecutableGuard.runningApp()
+    private var executableWatcher: DispatchSourceFileSystemObject?
     private var hidMonitor: HIDDeviceMonitor?
     private var inputMonitorRecovery = InputMonitorRecoveryPolicy()
     private var scrollTap: ScrollEventTap?
@@ -144,6 +151,12 @@ public final class WheelSeeController: ObservableObject {
     }
 
     public func startServices() {
+        guard checkRunningExecutable() else { return }
+        if executableWatcher == nil {
+            executableWatcher = executableGuard?.makeWatcher { [weak self] in
+                Task { @MainActor [weak self] in _ = self?.checkRunningExecutable() }
+            }
+        }
         refreshPermissions()
 
         if hidMonitor == nil {
@@ -251,6 +264,8 @@ public final class WheelSeeController: ObservableObject {
         preferencesStore.save(preferences)
         permissionTimer?.invalidate()
         permissionTimer = nil
+        executableWatcher?.cancel()
+        executableWatcher = nil
         lifecycleMonitor.stop()
         hidMonitor?.stop()
         hidMonitor = nil
@@ -656,6 +671,7 @@ public final class WheelSeeController: ObservableObject {
     /// Read-only checks run on lifecycle/timer; only explicit UI actions request
     /// permissions or retry a previously failed granted-but-unavailable monitor.
     public func refreshPermissions(userInitiated: Bool = false) {
+        guard checkRunningExecutable() else { return }
         let before = permissions
         let requiresIM: Bool = engineStorage.withLock { bundle in
             let activeMode = bundle.engine.calibration?.attributionMode
@@ -781,6 +797,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func ensureScrollTapRunning(mode: ScrollEventTap.Mode) {
+        guard checkRunningExecutable() else { return }
         if let existing = scrollTap, existing.isRunning, existing.mode == mode {
             return
         }
@@ -789,6 +806,7 @@ public final class WheelSeeController: ObservableObject {
         scrollTap = nil
         let storage = engineStorage
         let geometry = verticalGeometry
+        let binaryGuard = executableGuard
         let tap = ScrollEventTap(
             mode: mode,
             zoomAdapter: zoomAdapter,
@@ -856,6 +874,11 @@ public final class WheelSeeController: ObservableObject {
                 }
             },
             tapDisabledHandler: { [weak self] timestampNs in
+                // Exceptional disable/recovery only, never the normal input callback.
+                if binaryGuard?.isCurrent() == false {
+                    Task { @MainActor [weak self] in _ = self?.checkRunningExecutable() }
+                    return false
+                }
                 let allow = storage.withLock { bundle in
                     bundle.engine.handleTapDisabled(at: timestampNs)
                 }
@@ -894,6 +917,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func handleDevicesChanged(_ devices: [DeviceFingerprint]) {
+        guard !executableReplaced else { return }
         verticalGeometry.invalidate()
         let newIDs = Set(devices.map(\.registryEntryID))
         let currentOS = NativeZoomAdapter.currentOSVersionString
@@ -1016,7 +1040,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func attemptSafeRecoveryIfEligible() {
-        guard preferencesBeforeCalibration == nil else { return }
+        guard !executableReplaced, preferencesBeforeCalibration == nil else { return }
         let currentOS = NativeZoomAdapter.currentOSVersionString
         let mode = preferences.autoRebindCalibration?.attributionMode
         let verifiedDriverPID = mode == .hidppThumbWheelCorrelation
@@ -1077,7 +1101,35 @@ public final class WheelSeeController: ObservableObject {
         refreshPermissions()
     }
 
+    @discardableResult
+    private func checkRunningExecutable() -> Bool {
+        guard !executableReplaced else { return false }
+        guard executableGuard?.isCurrent() != false else {
+            executableReplaced = true
+            verticalGeometry.invalidate()
+            scrollTap?.stop()
+            scrollTap = nil
+            hidMonitor?.stop()
+            hidMonitor = nil
+            recoveryTask?.cancel()
+            recoveryTask = nil
+            wakeRecoveryTask?.cancel()
+            wakeRecoveryTask = nil
+            executableWatcher?.cancel()
+            executableWatcher = nil
+            engineStorage.withLock { bundle in
+                bundle.engine.invalidate(reason: .driverOrTopologyChanged)
+                bundle.calibrationAccumulator = nil
+                bundle.calibrationGeneration &+= 1
+            }
+            syncPublishedState()
+            return false
+        }
+        return true
+    }
+
     private func pollHealthAndPermissions() {
+        guard checkRunningExecutable() else { return }
         let before = preferences.autoRebindCalibration
         revalidateDriverAndRecover()
         if let tap = scrollTap, tap.recordedEventCount != latencySummary.totalRecorded {

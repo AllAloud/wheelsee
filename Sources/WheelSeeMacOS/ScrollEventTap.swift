@@ -30,6 +30,7 @@ public struct ScrollRoutingDiagnostics: Equatable, Sendable {
     public var driverVerticalLocation = VerticalLocationProbeCounts()
     public var otherVerticalLocation = VerticalLocationProbeCounts()
     public var verticalLocationCorrected: UInt64 = 0
+    public var backingScroll = BackingScrollProbeCounts()
     public var verticalGeometryUnavailable: UInt64 = 0
     public var verticalCompatibilityAttributed: UInt64 = 0
     public var selectedHIDHorizontal: UInt64 = 0
@@ -597,11 +598,23 @@ public final class ScrollEventTap: @unchecked Sendable {
         case .passThrough: break
         case .absorbSubUnitCarry, .emitNativeZoom:
             if shouldPreservePhase {
+                let probe = lock.withLock { routingDiagnostics != nil ? routingDiagnosticGeneration : nil }
+                let backingBefore = probe == nil ? nil : BackingScrollReading(event: event)
                 guard let copy = Self.neutralizedHorizontalPhaseEvent(event, snapshot: snapshot) else {
                     recordRoute(snapshot, .copyFailed)
                     return Unmanaged.passUnretained(event)
                 }
                 neutralPhaseEvent = copy
+                if let probe, let backingBefore {
+                    let originalAfter = BackingScrollReading(event: event)
+                    let copyAfter = BackingScrollReading(event: copy)
+                    let same = BackingScrollReading.sameBackingObject(original: event, copy: copy)
+                    lock.withLock {
+                        guard routingDiagnosticGeneration == probe else { return }
+                        routingDiagnostics?.backingScroll.observe(before: backingBefore,
+                            originalAfter: originalAfter, copyAfter: copyAfter, sameObject: same)
+                    }
+                }
             }
         }
 
