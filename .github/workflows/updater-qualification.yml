@@ -1,0 +1,33 @@
+name: Optional signed updater qualification
+on:
+  push:
+    branches: [feat/qualify-stable-signed-updates]
+permissions:
+  contents: read
+jobs:
+  updater:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      WHEELSEE_ENABLE_UPDATER: "1"
+      WHEELSEE_UPDATER_TEST_ONLY: "1"
+      WHEELSEE_UPDATE_PUBLIC_KEY: "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+      WHEELSEE_BUILD_NUMBER: "5"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and validate isolated updater package (no actual feed)
+        shell: bash
+        run: |
+          export WHEELSEE_UPDATE_FEED_URL="https://updates.invalid/appcast-$(uname -m).xml"
+          swift test -Xswiftc -warnings-as-errors --filter UpdatePolicyTests
+          ./scripts/package-app.sh
+          codesign --verify --deep --strict build/WheelSee.app
+          /usr/libexec/PlistBuddy -c 'Print SURequireSignedFeed' build/WheelSee.app/Contents/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print SUVerifyUpdateBeforeExtraction' build/WheelSee.app/Contents/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print SURequireFeedBundleIdentifier' build/WheelSee.app/Contents/Info.plist

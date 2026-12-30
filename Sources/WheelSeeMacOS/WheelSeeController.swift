@@ -272,6 +272,12 @@ public final class WheelSeeController: ObservableObject {
     }
 
     public func stopAllAndQuit() {
+        prepareForTermination()
+        NSApplication.shared.terminate(nil)
+    }
+
+    /// Also called for updater/system-initiated termination. Never touches TCC.
+    public func prepareForTermination() {
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
         recoveryTask?.cancel()
@@ -296,7 +302,6 @@ public final class WheelSeeController: ObservableObject {
         lifecycleMonitor.stop()
         hidMonitor?.stop()
         hidMonitor = nil
-        NSApplication.shared.terminate(nil)
     }
 
     /// Immediate fail-open disable path: tears down event tap, resets transient state,

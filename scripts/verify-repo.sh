@@ -21,10 +21,16 @@ if [[ "$SKIP_OPENSPEC" -eq 0 ]]; then
     fi
 fi
 
-echo "== Verify zero third-party runtime dependencies in Package.swift =="
+echo "== Verify no external source-package dependencies and at most the admitted Sparkle binary =="
 if grep -Eq '\.package\s*\(' Package.swift; then
     echo "ERROR: Unexpected external package dependency declared in Package.swift" >&2
     exit 1
+fi
+
+if [[ "$(grep -c '\.binaryTarget(' Package.swift)" != 1 ]] ||
+   ! grep -Fq 'https://github.com/sparkle-project/Sparkle/releases/download/2.11.2/Sparkle-for-Swift-Package-Manager.zip' Package.swift ||
+   ! grep -Fq '0510ce38ba0f7404ea1898c90eb6126990f995fca74e6d0e6145651e5896fa68' Package.swift; then
+    echo "ERROR: Unexpected binary runtime dependency" >&2; exit 1
 fi
 
 echo "== Verify no quarantined/forbidden identifiers in Sources/ or Tests/ =="

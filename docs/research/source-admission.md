@@ -102,3 +102,12 @@ Apple open-source
 identifies factual root scroll field indices X/Y/Z; WebKit public
 [getter declaration](https://github.com/WebKit/WebKit/blob/2f7f2a11688698603f8ef12421efd6e3ace72685/Source/WebCore/PAL/pal/spi/ios/IOKitSPIIOS.h).
 No kernel/proprietary code imported, no runtime package dependency.
+
+## Optional Sparkle updater (owner-approved research branch)
+
+Sparkle 2.11.2, upstream 436ee087635f9632a2337e3f8ad0d91a6daeff65,
+official [SwiftPM artifact](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.2)
+SHA-256 0510ce38ba0f7404ea1898c90eb6126990f995fca74e6d0e6145651e5896fa68.
+MIT and upstream bundled acknowledgments in licenses/Sparkle-LICENSE.txt.
+No source copied; use published API and official binary only. No updater network
+activity without explicit valid packaging configuration; production HOLD pending ADR 0007.

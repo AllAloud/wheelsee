@@ -13,6 +13,26 @@ SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 RELEASE_VERSION="${WHEELSEE_VERSION:-$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$ROOT_DIR/Resources/Info.plist")}"
 BUILD_NUMBER="${WHEELSEE_BUILD_NUMBER:-$(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$ROOT_DIR/Resources/Info.plist")}"
 ARCH="$(uname -m)"
+UPDATER="${WHEELSEE_ENABLE_UPDATER:-0}"
+SIGNING_MODE="${WHEELSEE_SIGNING_MODE:-auto}"
+if [[ "$UPDATER" != 0 && "$UPDATER" != 1 ]]; then exit 2; fi
+if [[ "$SIGNING_MODE" == auto ]]; then
+    if [[ "$SIGN_IDENTITY" == "-" ]]; then SIGNING_MODE=adhoc
+    elif [[ "$SIGN_IDENTITY" == *"Developer ID Application"* ]]; then SIGNING_MODE=developer-id
+    else SIGNING_MODE=development; fi
+fi
+case "$SIGNING_MODE" in
+    adhoc) [[ "$SIGN_IDENTITY" == "-" ]] ;;
+    self-signed) [[ "$SIGN_IDENTITY" =~ ^[A-Fa-f0-9]{40}$ ]] ;;
+    developer-id|development) [[ "$SIGN_IDENTITY" != "-" ]] ;;
+    *) echo "Invalid signing mode"; exit 2 ;;
+esac
+if [[ "$UPDATER" == 1 && "$SIGNING_MODE" != self-signed && "$SIGNING_MODE" != developer-id ]]; then
+    # Narrow disposable CI-only build. Never turns on a production endpoint.
+    [[ "${GITHUB_ACTIONS:-}" == true && "${WHEELSEE_UPDATER_TEST_ONLY:-}" == 1 &&
+       "${WHEELSEE_UPDATE_FEED_URL:-}" == "https://updates.invalid/appcast-$ARCH.xml" ]] ||
+       { echo "Updater requires explicit stable signing mode"; exit 2; }
+fi
 
 if [[ ! "$RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
     echo "ERROR: version must be a stable MAJOR.MINOR.PATCH (no v prefix)." >&2
@@ -64,28 +84,59 @@ if [[ "$(lipo -archs "$MACOS_DIR/WheelSee")" != "$ARCH" ]]; then
     exit 1
 fi
 
+if [[ "$UPDATER" == 1 ]]; then
+    python3 "$ROOT_DIR/scripts/configure-updater-plist.py" "$CONTENTS/Info.plist" "$ARCH"
+    FRAMEWORK="$BIN_DIR/Sparkle.framework"
+    if [[ ! -d "$FRAMEWORK" ]]; then
+        FRAMEWORK="$(find "$ROOT_DIR/.build/artifacts" -path '*/macos-arm64_x86_64/Sparkle.framework' -type d -print)"
+    fi
+    [[ -f "$FRAMEWORK/Versions/B/Sparkle" ]] || { echo "Missing exact Sparkle framework"; exit 1; }
+    mkdir -p "$CONTENTS/Frameworks"
+    ditto "$FRAMEWORK" "$CONTENTS/Frameworks/Sparkle.framework"
+    cp "$ROOT_DIR/licenses/Sparkle-LICENSE.txt" "$RESOURCES_DIR/Sparkle-LICENSE.txt"
+fi
 echo "== Validating Info.plist =="
 plutil -lint "$CONTENTS/Info.plist"
 
-echo "== Inspecting dynamic library closure (must contain Apple system frameworks only) =="
+echo "== Inspecting dynamic library closure (Apple frameworks and admitted Sparkle only) =="
 otool -L "$MACOS_DIR/WheelSee"
-if otool -L "$MACOS_DIR/WheelSee" | tail -n +2 | grep -Ev '^\s*(/System/Library/|/usr/lib/)' ; then
+if otool -L "$MACOS_DIR/WheelSee" | tail -n +2 | grep -Ev '^[[:space:]]*(/System/Library/|/usr/lib/|@rpath/Sparkle.framework/Versions/B/Sparkle[[:space:]])' ; then
     echo "ERROR: Unexpected non-system dynamic library linked into WheelSee" >&2
     exit 1
 fi
 
-echo "== Code signing (identity: $SIGN_IDENTITY) =="
+echo "== Code signing (mode: $SIGNING_MODE) =="
 SIGNING_TIER="AD-HOC (NOT APPLE-NOTARIZED)"
-if [[ "$SIGN_IDENTITY" == "-" ]]; then
-    codesign --force --sign - --entitlements "$ROOT_DIR/Resources/WheelSee.entitlements" "$APP_BUNDLE"
-    echo "NOTE: Ad-hoc signed; not Apple-notarized. Downloaded builds may be blocked by Gatekeeper."
-else
-    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" --entitlements "$ROOT_DIR/Resources/WheelSee.entitlements" "$APP_BUNDLE"
-    if [[ "$SIGN_IDENTITY" == *"Developer ID Application"* ]]; then
+SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
+if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then SIGN_ARGS+=(--keychain "$CODESIGN_KEYCHAIN"); fi
+case "$SIGNING_MODE" in
+    adhoc) SIGN_ARGS+=(--timestamp=none) ;;
+    self-signed)
+        SIGN_ARGS+=(--timestamp=none)
+        SIGNING_TIER="SELF-SIGNED (UNNOTARIZED; GATEKEEPER AND TCC NOT GUARANTEED)"
+        ;;
+    developer-id)
+        SIGN_ARGS+=(--options runtime --timestamp)
         SIGNING_TIER="DEVELOPER ID SIGNED (UNNOTARIZED)"
-    else
-        SIGNING_TIER="DEVELOPMENT SIGNED (LOCAL ONLY — NOT DISTRIBUTABLE)"
-    fi
+        ;;
+    development)
+        SIGN_ARGS+=(--timestamp=none)
+        SIGNING_TIER="DEVELOPMENT SIGNED (LOCAL ONLY)"
+        ;;
+esac
+if [[ "$UPDATER" == 1 ]]; then
+    FRAMEWORK="$CONTENTS/Frameworks/Sparkle.framework"
+    # Sign nested code inside-out, never --deep signing.
+    for helper in "$FRAMEWORK/Versions/B/XPCServices/"*.xpc \
+                  "$FRAMEWORK/Versions/B/Updater.app" "$FRAMEWORK/Versions/B/Autoupdate"; do
+        [[ -e "$helper" ]] || { echo "Missing admitted Sparkle helper"; exit 1; }
+        codesign "${SIGN_ARGS[@]}" "$helper"
+    done
+    codesign "${SIGN_ARGS[@]}" "$FRAMEWORK"
+fi
+codesign "${SIGN_ARGS[@]}" --entitlements "$ROOT_DIR/Resources/WheelSee.entitlements" "$APP_BUNDLE"
+if [[ "$SIGNING_MODE" == developer-id ]]; then
+    codesign -dv --verbose=4 "$APP_BUNDLE" 2>&1 | grep -q '^Authority=Developer ID Application:'
 fi
 
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
@@ -95,7 +146,7 @@ rm -f "$DIST_ZIP"
 ditto -c -k --keepParent "$APP_BUNDLE" "$DIST_ZIP"
 
 if [[ -n "${NOTARY_PROFILE:-}" ]]; then
-    if [[ "$SIGN_IDENTITY" != *"Developer ID Application"* ]]; then
+    if [[ "$SIGNING_MODE" != developer-id ]]; then
         echo "ERROR: NOTARY_PROFILE requires a 'Developer ID Application' CODESIGN_IDENTITY." >&2
         exit 1
     fi

@@ -1,6 +1,6 @@
 # Third-party notices
 
-WheelSee has zero third-party runtime package dependencies. Original WheelSee code is licensed under the MIT License (see `LICENSE`). Selectively adapted MIT-licensed code and referenced public factual constants are documented below.
+Ordinary WheelSee builds have zero third-party runtime package dependencies. Explicit updater-enabled builds include the pinned Sparkle framework. Original WheelSee code is licensed under the MIT License (see `LICENSE`). Selectively adapted MIT-licensed code and referenced public factual constants are documented below.
 
 ## Selectively adapted MIT-licensed source
 
@@ -104,3 +104,7 @@ Apple IOHIDFamily public source `5fbce918205a2cbee3a7b181b5ead23f4475718a`
 (`IOHIDEventTypes.h`) and WebKit public SPI header
 `2f7f2a11688698603f8ef12421efd6e3ace72685` (`IOKitSPIIOS.h`):
 factual field offsets/type getter declaration only, no code copied.
+
+## Optional software updater
+
+Sparkle 2.11.2 (MIT and bundled third-party notices), upstream commit `436ee087635f9632a2337e3f8ad0d91a6daeff65`, official SwiftPM binary SHA-256 `0510ce38ba0f7404ea1898c90eb6126990f995fca74e6d0e6145651e5896fa68`. See [upstream release](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.2) and `licenses/Sparkle-LICENSE.txt`. No updater source is copied; the binary is bundled only when explicitly configured.

@@ -5,6 +5,7 @@ import WheelSeeMacOS
 
 struct MenuBarContentView: View {
     @ObservedObject var controller: WheelSeeController
+    @ObservedObject var updater: WheelSeeUpdater
     let openCalibration: () -> Void
     @State private var showSetupGuide = false
     @State private var showDriverDetails = false
@@ -42,6 +43,15 @@ struct MenuBarContentView: View {
 
             Divider()
 
+            if updater.available {
+                Toggle("Check for updates automatically", isOn: Binding(
+                    get: { updater.automaticChecks }, set: { updater.setAutomaticChecks($0) }))
+                Toggle("Download and install updates automatically", isOn: Binding(
+                    get: { updater.automaticInstall }, set: { updater.setAutomaticInstall($0) }))
+                    .disabled(!updater.automaticChecks)
+                Button("Check for Updates…") { updater.checkNow() }
+                Divider()
+            }
             footerActions
         }
         .padding(14)

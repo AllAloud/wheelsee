@@ -1,0 +1,11 @@
+# ADR 0007: Stable signing and optional authenticated updates
+
+Status: proposed / experimental; no release admission.
+
+Maintain the existing bundle identifier. Signing trust and update delivery are separate. Apple [TN3127](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) explains privacy grants and designated requirements, while [TN2206](https://developer.apple.com/library/archive/technotes/tn2206/_index.html) distinguishes policy subsystems and signing identity. Neither guarantees macOS Accessibility/Input Monitoring grant retention for a self-signed app. No TCC database or trust-store changes are allowed on a recipient. Never assert notarization or Gatekeeper acceptance.
+
+The disposable probe [52776443182](https://github.com/AllAloud/wheelsee/actions/runs/52776443182) on macOS 15.8.3 Intel/ARM verified ad-hoc hash requirements reject the alternate build, Gatekeeper rejection, and no valid self-signed signing identity without trust change on the signing runner. This is a feasibility limit, not a proof of equivalence or TCC behavior. Publication HOLD.
+
+Use Sparkle 2.11.2, pinned official binary archive and license, optional explicit build. Independent Ed25519 update key and signed HTTPS appcast/archives; no system profile. Same architecture feed, numeric build monotonicity, native binary release verification. Default manual-only checks, user may enable automatic checks then downloads/installation. Termination disarms native input services and relaunch checks current permissions. No custom installer, trust bypass, or auth changes.
+
+Later production provisioning requires owner approval: dedicated publisher signing cert/private key and separately generated Sparkle EdDSA private key, encrypted offline backups under owner control, separate protected environment secrets, explicit fingerprint/public key pin, restricted release workflow, never expose keys in logs/artifacts or PR jobs. Sign archives before feed, publish signed feed last. No downgrade via appcast; rollback uses a newly signed higher build. Certificate renewal or EdDSA rotation requires independently reviewed migration and fresh physical permission testing; key compromise stops updates and requires explicit recovery. Developer ID remains a supported future signing mode, no paid account now.

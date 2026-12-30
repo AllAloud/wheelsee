@@ -8,11 +8,13 @@ private enum WheelSeeRuntime {
     static let controller = WheelSeeController(autoStart: true)
     static let calibration = CalibrationWindowCoordinator(controller: controller)
     static let permissionRecovery = PermissionRecoveryCoordinator(controller: controller)
+    static let updater = WheelSeeUpdater()
 }
 
 @MainActor
 final class WheelSeeAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        WheelSeeRuntime.updater.start()
         // The menu is not necessarily opened after a permission-triggered relaunch.
         if !WheelSeeRuntime.calibration.resumeIfPending() {
             WheelSeeRuntime.permissionRecovery.showIfNeeded()
@@ -22,6 +24,7 @@ final class WheelSeeAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         WheelSeeRuntime.calibration.beginTermination()
         WheelSeeRuntime.permissionRecovery.beginTermination()
+        WheelSeeRuntime.controller.prepareForTermination()
         return .terminateNow
     }
 
@@ -36,7 +39,7 @@ struct WheelSeeApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            MenuBarContentView(controller: controller, openCalibration: { WheelSeeRuntime.calibration.show() })
+            MenuBarContentView(controller: controller, updater: WheelSeeRuntime.updater, openCalibration: { WheelSeeRuntime.calibration.show() })
                 .onAppear {
                     controller.startServices()
                 }

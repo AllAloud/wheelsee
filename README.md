@@ -139,3 +139,9 @@ Have a different thumbwheel mouse? [Open a compatibility report](https://github.
 ## License
 
 [MIT](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md). WheelSee is an independent AllAloud project and is not affiliated with Apple or Logitech.
+
+### Update research
+
+An optional signed Sparkle updater is under qualification. Current ad-hoc downloads are
+not notarized; macOS can require renewed Accessibility and Input Monitoring approval
+after an update. No stable self-signed or automatic update release is admitted yet.
