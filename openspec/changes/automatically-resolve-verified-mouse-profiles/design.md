@@ -19,3 +19,12 @@ A separate first-run observation-only vertical setup and additional generic
 driver/mouse profiles remain future work. An unknown device continues to use
 attended guided calibration. Current candidate does not auto-switch unverified
 devices or infer invisible driver behavior from process names alone.
+
+Display known process presence separately from observed event attribution.
+OpenLogi is detected only as a candidate via its public packaged agent path
+(metadata 718a55ee2ae58e29390be9b948620922463bbc3d); no source or configuration
+is read and no OpenLogi support claim. When both known agents run or the process
+scan is truncated, paired Logitech profiles fail open; generic exact hardware
+sender attribution remains independent. The UI uses only actual installed app
+icons provided by macOS, never bundles upstream brand assets; ambiguous or
+missing apps use a neutral mouse symbol. No PID/path is shown or persisted.

@@ -167,6 +167,37 @@ final class WheelSeeCoreTests: XCTestCase {
         XCTAssertTrue(engine.preferences.verifiedProfiles.isEmpty)
     }
 
+    func testDriverStatusSeparatesPresenceFromCurrentAttributionAndPermission() {
+        let native = MouseDriverPresence(scanComplete: true)
+        XCTAssertEqual(native.displayName, "No known third-party driver detected")
+        XCTAssertEqual(MouseDriverPresence().displayName, "Driver detection unavailable")
+        let logi = MouseDriverPresence(scanComplete: true, optionsPlusCount: 1)
+        let open = MouseDriverPresence(scanComplete: true, openLogiCount: 1)
+        XCTAssertEqual(open.displayName, "OpenLogi detected — unverified")
+        XCTAssertTrue(MouseDriverPresence(scanComplete: true, optionsPlusCount: 1, openLogiCount: 1)
+            .displayName.contains("ambiguous"))
+        let direct = MouseProfileStatus(driver: native, liveMode: .directSenderID,
+            observedMode: .directSenderID, horizontalEnabled: true, horizontalActive: true,
+            permissionsReady: true)
+        XCTAssertEqual(direct.routeDescription, "Verified direct hardware input")
+        let prepared = MouseProfileStatus(driver: logi, liveMode: .hidppThumbWheelCorrelation,
+            horizontalEnabled: true, horizontalActive: true, verticalAvailable: true, permissionsReady: true)
+        XCTAssertTrue(prepared.routeDescription.contains("awaiting current input"))
+        XCTAssertEqual(prepared.verticalDescription, "Available, off")
+        let observed = MouseProfileStatus(driver: logi, liveMode: .hidppThumbWheelCorrelation,
+            observedMode: .hidppThumbWheelCorrelation, horizontalEnabled: true, horizontalActive: true,
+            verticalAvailable: true, verticalEnabled: true, verticalArmed: true, permissionsReady: true)
+        XCTAssertEqual(observed.routeDescription, "Verified Options+ input")
+        let verticalOnly = MouseProfileStatus(driver: logi, observedMode: .hidppThumbWheelCorrelation,
+            verticalAvailable: true, verticalEnabled: true, verticalArmed: true, permissionsReady: true)
+        XCTAssertEqual(verticalOnly.horizontalDescription, "Off")
+        XCTAssertEqual(verticalOnly.routeDescription, "Verified Options+ input")
+        let missing = MouseProfileStatus(driver: open, savedMode: .hidppThumbWheelCorrelation,
+            horizontalEnabled: true, verticalEnabled: true, permissionsReady: false)
+        XCTAssertEqual(missing.routeDescription, "Waiting for required access")
+        XCTAssertEqual(missing.verticalDescription, "Waiting for access")
+    }
+
     func testVerifiedResolverDoesNotInventDirectOrUnrelatedProfiles() throws {
         let engine = makeOptionsPlusEngineForScrollSequence()
         let options = try XCTUnwrap(engine.preferences.autoRebindCalibration)

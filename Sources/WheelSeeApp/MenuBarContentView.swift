@@ -7,6 +7,7 @@ struct MenuBarContentView: View {
     @ObservedObject var controller: WheelSeeController
     let openCalibration: () -> Void
     @State private var showSetupGuide = false
+    @State private var showDriverDetails = false
 
     private var eligibleMice: [DeviceFingerprint] {
         controller.connectedDevices.filter { !$0.isBuiltInOrTrackpad }
@@ -150,6 +151,38 @@ struct MenuBarContentView: View {
                 }
                 .labelsHidden()
                 .accessibilityLabel("Select physical mouse")
+            }
+
+            HStack(alignment: .top, spacing: 8) {
+                if let icon = controller.driverIcon {
+                    Image(nsImage: icon).resizable().scaledToFit().frame(width: 24, height: 24)
+                        .accessibilityHidden(true)
+                } else {
+                    Image(systemName: "computermouse").font(.title3).frame(width: 24, height: 24)
+                        .accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(controller.driverPresence.displayName).font(.caption).fontWeight(.semibold)
+                    Text(controller.mouseProfileStatus.routeDescription)
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .accessibilityElement(children: .combine)
+            DisclosureGroup("Mouse & driver details", isExpanded: $showDriverDetails) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Mouse: \(selectedDevice?.displayName ?? controller.preferences.selectedDeviceDisplayName ?? "Not selected")")
+                    Text("Driver: \(controller.driverPresence.displayName)")
+                    Text("Profile: \(controller.mouseProfileStatus.routeDescription)")
+                    Text("Thumbwheel zoom: \(controller.mouseProfileStatus.horizontalDescription)")
+                    Text("Logitech scroll compatibility: \(controller.mouseProfileStatus.verticalDescription)")
+                    Text("Profiles switch automatically only between verified modes. Other driver detection does not establish compatibility.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Button("Recheck mouse and driver") { controller.refreshPermissions(userInitiated: true) }
+                        .accessibilityHint("Refreshes current permissions, mouse detection and verified profile selection without changing system settings.")
+                }
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             if let cal = controller.activeCalibration {

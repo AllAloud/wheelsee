@@ -606,6 +606,32 @@ final class WheelSeeMacOSTests: XCTestCase {
         XCTAssertEqual(foundAfterRetry, [grownAgentPID])
     }
 
+    func testKnownDriverPresenceAndIconPathsDoNotAuthorizeOpenLogi() {
+        let paths = [
+            "/Library/Application Support/Logitech/LogiOptionsPlus/logioptionsplus_agent.app/Contents/MacOS/logioptionsplus_agent",
+            "/Applications/OpenLogi.app/Contents/Library/LoginItems/OpenLogiAgent.app/Contents/MacOS/openlogi-agent",
+            "/tmp/openlogi-agent"
+        ]
+        func detect(_ selected: [String]) -> (presence: MouseDriverPresence, optionsPlusPIDs: Set<Int32>, iconBundlePath: String?) {
+            WheelSeeController.enumerateKnownDrivers(listPIDs: { buffer, _ in
+                guard let buffer else { return Int32(selected.count) }
+                for i in selected.indices { buffer[i] = pid_t(i + 1) }
+                return Int32(selected.count)
+            }, pathForPID: { selected[Int($0) - 1] })
+        }
+        let options = detect([paths[0]])
+        XCTAssertEqual(options.optionsPlusPIDs, [1])
+        XCTAssertTrue(options.iconBundlePath?.hasSuffix("logioptionsplus_agent.app") == true)
+        let open = detect([paths[1], paths[2]])
+        XCTAssertEqual(open.presence.openLogiCount, 1)
+        XCTAssertTrue(open.optionsPlusPIDs.isEmpty)
+        XCTAssertEqual(open.iconBundlePath, "/Applications/OpenLogi.app")
+        XCTAssertEqual(detect(paths).presence.openLogiCount, 1)
+        XCTAssertNil(detect(paths).iconBundlePath)
+        XCTAssertTrue(detect(paths).presence.displayName.contains("ambiguous"))
+        XCTAssertFalse(detect([]).presence.scanComplete)
+    }
+
     func testHIDDeviceMonitorStopRestartGenerationIsolation() {
         let monitor = HIDDeviceMonitor(
             onDevicesChanged: { _ in },

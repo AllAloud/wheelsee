@@ -27,6 +27,8 @@ private struct EngineStateBundle {
     var lastRecoverySignalNs: UInt64 = 0
     var lastHorizontalPassThroughReason: PassThroughReason?
     var routingInputEvidence: ScrollRoutingDiagnostics?
+    var lastObservedCalibration: SelectedDeviceCalibration?
+    var lastObservedVerticalPID: Int32?
 }
 
 /// Main-actor coordinator binding the pure `ZoomClassifierEngine` to the macOS adapters,
@@ -42,6 +44,10 @@ public final class WheelSeeController: ObservableObject {
     @Published public private(set) var lastHorizontalPassThroughReason: PassThroughReason?
     @Published public private(set) var verticalCompatibilityActive = false
     @Published public private(set) var verticalCompatibilityAvailable = false
+    @Published public private(set) var driverPresence = MouseDriverPresence()
+    @Published public private(set) var mouseProfileStatus = MouseProfileStatus()
+    @Published public private(set) var driverIcon: NSImage?
+    private var driverIconPath: String?
     @Published public private(set) var routingDiagnosticsActive = false
     @Published public private(set) var routingDiagnosticsReport: ScrollRoutingDiagnostics?
     @Published public private(set) var latencySummary: LatencyHistogram.Summary = LatencyHistogram().summary()
@@ -339,6 +345,7 @@ public final class WheelSeeController: ObservableObject {
         updated.verticalCompatibilityEnabled = enabled
         engineStorage.withLock { bundle in
             bundle.engine.updatePreferences(updated)
+            bundle.lastObservedVerticalPID = nil
             if !enabled { bundle.engine.updateVerticalDriverPID(nil) }
         }
         syncPublishedState()
@@ -657,11 +664,28 @@ public final class WheelSeeController: ObservableObject {
     /// permissions or retry a previously failed granted-but-unavailable monitor.
     public func refreshPermissions(userInitiated: Bool = false) {
         let before = permissions
+        let detected = Self.detectKnownDriverPresence()
+        if driverPresence != detected.presence { driverPresence = detected.presence }
+        if driverIconPath != detected.iconBundlePath {
+            driverIconPath = detected.iconBundlePath
+            if let path = detected.iconBundlePath, FileManager.default.fileExists(atPath: path) {
+                driverIcon = NSWorkspace.shared.icon(forFile: path)
+            } else {
+                driverIcon = nil
+            }
+        }
         if preferencesBeforeCalibration == nil,
            preferences.autoRebindCalibration?.attributionMode == .hidppThumbWheelCorrelation
             || preferences.verifiedProfiles.contains(where: { $0.attributionMode == .hidppThumbWheelCorrelation }) {
-            let context = VerifiedDriverContext(verifiedPIDs: Self.resolveVerifiedOptionsPlusAgentPIDs())
-            engineStorage.withLock { $0.engine.reconcileVerifiedDriverContext(context) }
+            let context: VerifiedDriverContext = !detected.presence.scanComplete || detected.presence.openLogiCount > 0
+                ? .ambiguous : VerifiedDriverContext(verifiedPIDs: detected.optionsPlusPIDs)
+            engineStorage.withLock { bundle in
+                bundle.engine.reconcileVerifiedDriverContext(context)
+                if bundle.lastObservedVerticalPID != detected.optionsPlusPIDs.first
+                    || detected.optionsPlusPIDs.count != 1 || detected.presence.openLogiCount > 0 {
+                    bundle.lastObservedVerticalPID = nil
+                }
+            }
             syncPublishedState()
         }
         let requiresIM: Bool = engineStorage.withLock { bundle in
@@ -694,6 +718,10 @@ public final class WheelSeeController: ObservableObject {
             calibrationProgress.statusMessage = "Mouse permissions changed. Allow required access, then retry the wheel check."
         }
         let suspended = engineStorage.withLock { bundle -> Bool in
+            if bundle.engine.permissions != perms {
+                bundle.lastObservedCalibration = nil
+                bundle.lastObservedVerticalPID = nil
+            }
             bundle.engine.updatePermissions(perms)
             return bundle.engine.isSuspended
         }
@@ -796,13 +824,21 @@ public final class WheelSeeController: ObservableObject {
         scrollTap = nil
         let storage = engineStorage
         let geometry = verticalGeometry
+        geometry.invalidate()
+        storage.withLock { bundle in
+            bundle.lastObservedCalibration = nil
+            bundle.lastObservedVerticalPID = nil
+        }
         let tap = ScrollEventTap(
             mode: mode,
             zoomAdapter: zoomAdapter,
             diagnosticDriverPID: activeCalibration?.verifiedDriverPID ?? Self.resolveUniqueVerifiedOptionsPlusAgentPID(),
             verticalCompatibilityHandler: { snapshot, point in
-                guard let sample = storage.withLock({ $0.engine.claimVerticalCompatibilitySample(snapshot) })
-                else { return .notAttributed }
+                guard let sample = storage.withLock({ bundle -> RawHIDWheelSample? in
+                    guard let sample = bundle.engine.claimVerticalCompatibilitySample(snapshot) else { return nil }
+                    bundle.lastObservedVerticalPID = snapshot.sourceProcessID
+                    return sample
+                }) else { return .notAttributed }
                 guard let target = geometry.target(sample: sample, event: point, now: snapshot.timestampNs)
                 else { return .geometryUnavailable }
                 return .correctedTarget(target)
@@ -810,6 +846,11 @@ public final class WheelSeeController: ObservableObject {
             classifyHandler: { [weak self] snapshot in
                 let (decision, shouldCheck): (ClassificationDecision, Bool) = storage.withLock { bundle in
                     let decision = bundle.engine.classify(snapshot)
+                    switch decision {
+                    case .emitNativeZoom, .absorbSubUnitCarry:
+                        bundle.lastObservedCalibration = bundle.engine.calibration
+                    case .passThrough: break
+                    }
                     if snapshot.hasNonZeroHorizontalAxis && !snapshot.hasNonZeroVerticalOrTertiaryAxis,
                        snapshot.userData != WheelSeeEventConstants.originMarker {
                         if case .passThrough(let reason) = decision {
@@ -902,6 +943,10 @@ public final class WheelSeeController: ObservableObject {
 
     private func handleDevicesChanged(_ devices: [DeviceFingerprint]) {
         verticalGeometry.invalidate()
+        engineStorage.withLock { bundle in
+            bundle.lastObservedCalibration = nil
+            bundle.lastObservedVerticalPID = nil
+        }
         let newIDs = Set(devices.map(\.registryEntryID))
         let currentOS = NativeZoomAdapter.currentOSVersionString
         let verifiedDriverPID = Self.resolveUniqueVerifiedOptionsPlusAgentPID()
@@ -947,6 +992,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func handleInvalidation(_ reason: InvalidationReason) {
+        verticalGeometry.invalidate()
         recoveryTask?.cancel()
         recoveryTask = nil
         wakeRecoveryTask?.cancel()
@@ -957,6 +1003,8 @@ public final class WheelSeeController: ObservableObject {
             bundle.calibrationGeneration &+= 1
             bundle.calibrationAccumulator = nil
             bundle.recentHIDPPSamples.removeAll(keepingCapacity: true)
+            bundle.lastObservedCalibration = nil
+            bundle.lastObservedVerticalPID = nil
             bundle.engine.invalidate(reason: reason)
             return bundle.engine.isSuspended
         }
@@ -1125,55 +1173,76 @@ public final class WheelSeeController: ObservableObject {
     /// Used strictly as an additional provenance check alongside genuine HID++ 0x2150
     /// thumbwheel notifications — never sufficient for attribution on its own.
     nonisolated public static func resolveVerifiedOptionsPlusAgentPIDs() -> Set<Int32> {
-        enumerateVerifiedOptionsPlusAgentPIDs(
-            listPIDs: { buffer, bufferBytes in
-                proc_listallpids(buffer, bufferBytes)
-            },
+        detectKnownDriverPresence().optionsPlusPIDs
+    }
+
+    /// Identity only, not attribution: public OpenLogi packaging metadata
+    /// (718a55ee2ae58e29390be9b948620922463bbc3d) names this exact agent.
+    nonisolated internal static func isOpenLogiCandidatePath(_ path: String) -> Bool {
+        path.hasSuffix("/OpenLogi.app/Contents/Library/LoginItems/OpenLogiAgent.app/Contents/MacOS/openlogi-agent")
+    }
+
+    nonisolated private static func detectKnownDriverPresence()
+        -> (presence: MouseDriverPresence, optionsPlusPIDs: Set<Int32>, iconBundlePath: String?) {
+        enumerateKnownDrivers(
+            listPIDs: { buffer, bufferBytes in proc_listallpids(buffer, bufferBytes) },
             pathForPID: { pid in
                 var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
                 let len = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
                 guard len > 0 else { return nil }
                 return String(cString: pathBuf)
-            }
-        )
+            })
     }
 
-    /// Deterministic, injectable core of `resolveVerifiedOptionsPlusAgentPIDs()` for unit testing
-    /// PID-count handling, truncation retries, and agents appearing late in the process table.
     nonisolated internal static func enumerateVerifiedOptionsPlusAgentPIDs(
         listPIDs: (_ buffer: UnsafeMutablePointer<pid_t>?, _ bufferBytes: Int32) -> Int32,
         pathForPID: (_ pid: pid_t) -> String?
     ) -> Set<Int32> {
-        let initialCount = listPIDs(nil, 0)
-        guard initialCount > 0 else { return [] }
+        enumerateKnownDrivers(listPIDs: listPIDs, pathForPID: pathForPID).optionsPlusPIDs
+    }
 
+    nonisolated internal static func enumerateKnownDrivers(
+        listPIDs: (_ buffer: UnsafeMutablePointer<pid_t>?, _ bufferBytes: Int32) -> Int32,
+        pathForPID: (_ pid: pid_t) -> String?
+    ) -> (presence: MouseDriverPresence, optionsPlusPIDs: Set<Int32>, iconBundlePath: String?) {
+        let initialCount = listPIDs(nil, 0)
+        guard initialCount > 0 else { return (.init(), [], nil) }
         var capacity = max(64, Int(initialCount) + 64)
         var pids: [pid_t] = []
         var actualCount = 0
-
+        var complete = false
         for _ in 0..<3 {
             pids = [pid_t](repeating: 0, count: capacity)
             let byteSize = Int32(clamping: capacity * MemoryLayout<pid_t>.size)
-            let count = Int(listPIDs(&pids, byteSize))
-            if count <= 0 {
-                return []
-            }
-            actualCount = min(count, capacity)
-            if count < capacity {
-                break
-            }
+            let count = listPIDs(&pids, byteSize)
+            guard count > 0 else { return (.init(), [], nil) }
+            actualCount = min(Int(count), capacity)
+            if Int(count) < capacity { complete = true; break }
             capacity *= 2
         }
-
-        var verified: Set<Int32> = []
-        for i in 0..<actualCount {
-            let pid = pids[i]
+        // Never present a truncated process list as proof a driver is absent.
+        guard complete else { return (.init(), [], nil) }
+        var options: Set<Int32> = []
+        var openLogi: Set<Int32> = []
+        var optionsBundle: String?
+        var openLogiBundle: String?
+        for pid in pids.prefix(actualCount) {
             guard pid > 0, let path = pathForPID(pid) else { continue }
             if isVerifiedOptionsPlusAgentPath(path) {
-                verified.insert(pid)
+                options.insert(pid)
+                if let range = path.range(of: "/Contents/MacOS/", options: .backwards) {
+                    optionsBundle = String(path[..<range.lowerBound])
+                }
+            } else if isOpenLogiCandidatePath(path) {
+                openLogi.insert(pid)
+                if let range = path.range(of: "/Contents/Library/LoginItems/OpenLogiAgent.app/") {
+                    openLogiBundle = String(path[..<range.lowerBound])
+                }
             }
         }
-        return verified
+        let iconPath = options.count == 1 && openLogi.isEmpty ? optionsBundle
+            : (openLogi.count == 1 && options.isEmpty ? openLogiBundle : nil)
+        return (.init(scanComplete: true, optionsPlusCount: options.count, openLogiCount: openLogi.count), options, iconPath)
     }
 
     private func syncPublishedState() {
@@ -1190,7 +1259,10 @@ public final class WheelSeeController: ObservableObject {
                 bundle.engine.counters,
                 bundle.lastHorizontalPassThroughReason,
                 bundle.engine.isVerticalCompatibilityReady,
-                bundle.engine.isVerticalCompatibilityAvailable
+                bundle.engine.isVerticalCompatibilityAvailable,
+                bundle.lastObservedCalibration == bundle.engine.calibration && bundle.engine.calibration != nil
+                    ? bundle.engine.calibration?.attributionMode : nil,
+                bundle.lastObservedVerticalPID != nil
             )
         }
         if operationalState != snap.0 { operationalState = snap.0 }
@@ -1202,5 +1274,12 @@ public final class WheelSeeController: ObservableObject {
         let compatibilityActive = snap.6 && (scrollTap?.isRunning ?? false) && scrollTap?.mode == .active
         if verticalCompatibilityActive != compatibilityActive { verticalCompatibilityActive = compatibilityActive }
         if verticalCompatibilityAvailable != snap.7 { verticalCompatibilityAvailable = snap.7 }
+        let observed = compatibilityActive && snap.9 ? AttributionMode.hidppThumbWheelCorrelation : snap.8
+        let status = MouseProfileStatus(driver: driverPresence, liveMode: snap.3?.attributionMode,
+            observedMode: observed, savedMode: snap.2.autoRebindCalibration?.attributionMode,
+            horizontalEnabled: snap.2.isEnabled, horizontalActive: snap.0.isActive && (scrollTap?.isRunning ?? false),
+            verticalAvailable: snap.7, verticalEnabled: snap.2.verticalCompatibilityEnabled,
+            verticalArmed: compatibilityActive, permissionsReady: snap.1.isReadyForActiveTap)
+        if mouseProfileStatus != status { mouseProfileStatus = status }
     }
 }

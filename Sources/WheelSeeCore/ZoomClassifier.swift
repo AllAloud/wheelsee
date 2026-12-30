@@ -642,7 +642,10 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
     }
 
     private var verticalCandidateRegistryID: UInt64? {
-        guard !isSuspended,
+        // A conflicting driver or unavailable process scan cannot authorize
+        // the Logitech route, even with a previously valid saved profile.
+        guard verifiedDriverContext != .ambiguous, verifiedDriverContext != .absent,
+              !isSuspended,
               permissions.accessibilityGranted, permissions.inputMonitoringGranted,
               permissions.inputMonitoringReady,
               let pid = verticalDriverPID, pid > 0,
