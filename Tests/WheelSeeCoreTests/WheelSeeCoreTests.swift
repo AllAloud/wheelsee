@@ -1,4 +1,5 @@
 import XCTest
+import CoreGraphics
 @testable import WheelSeeCore
 
 /// Deterministic PRNG (SplitMix64) so synthetic classification matrices are 100% reproducible.

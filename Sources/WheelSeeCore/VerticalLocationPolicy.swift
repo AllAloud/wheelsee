@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 /// Validated full-screen viewport math; no coordinate guess if the current
 /// zoom mode, display, transform or physical pointer is ambiguous.
