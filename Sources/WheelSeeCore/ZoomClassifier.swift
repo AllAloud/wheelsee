@@ -122,6 +122,12 @@ public struct BoundedHIDRingBuffer: Sendable, Equatable {
         at eventTimestampNs: UInt64,
         maxAgeNs: UInt64
     ) -> RawHIDWheelSample? {
+        consumeMatchingSample(targetRegistryID: targetRegistryID, axis: .horizontal,
+            at: eventTimestampNs, maxAgeNs: maxAgeNs)
+    }
+
+    public mutating func consumeMatchingSample(targetRegistryID: UInt64, axis: HIDWheelAxis,
+        at eventTimestampNs: UInt64, maxAgeNs: UInt64) -> RawHIDWheelSample? {
         var bestIndex: Int?
         var bestTimestamp: UInt64 = 0
 
@@ -129,7 +135,7 @@ public struct BoundedHIDRingBuffer: Sendable, Equatable {
             guard let entry = storage[i],
                   !entry.consumed,
                   entry.sample.registryEntryID == targetRegistryID,
-                  entry.sample.axis == .horizontal,
+                  entry.sample.axis == axis,
                   entry.sample.rawDelta != 0,
                   eventTimestampNs >= entry.sample.timestampNs,
                   (eventTimestampNs - entry.sample.timestampNs) <= maxAgeNs else {
@@ -205,6 +211,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
     /// Anti-double-zoom timestamps guarding against simultaneous direct + synthetic streams.
     private var lastDirectHorizontalEmitNs: UInt64 = 0
     private var lastSyntheticHorizontalEmitNs: UInt64 = 0
+    private var verticalDriverPID: Int32?
 
     /// Explicit suspension flag preventing periodic recovery from re-arming the tap
     /// while the Mac is asleep or the user's macOS login session is inactive.
@@ -251,6 +258,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         let postDestinationChanged = preferences.postDestination != updated.postDestination
         preferences = WheelSeePreferences(
             isEnabled: updated.isEnabled,
+            verticalCompatibilityEnabled: updated.verticalCompatibilityEnabled,
             direction: updated.direction,
             sensitivity: updated.sensitivity,
             launchAtLogin: updated.launchAtLogin,
@@ -262,7 +270,12 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         if postDestinationChanged {
             invalidate(reason: .nativeRouteChanged)
         } else if !updated.isEnabled && wasEnabled {
-            invalidate(reason: .userDisabled)
+            normalizer.reset()
+            hidBuffer.clear()
+            hidppTracker.clear()
+            lastDirectHorizontalEmitNs = 0
+            lastSyntheticHorizontalEmitNs = 0
+            recomputeOperationalState()
         } else if deviceChanged {
             invalidate(reason: .userChangedDevice)
         } else {
@@ -278,9 +291,14 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
     }
 
     public mutating func updatePermissions(_ updated: PermissionSnapshot) {
-        let hadAuth = permissions.isAuthorizedForActiveTap
+        let hadAuth = permissions.isReadyForActiveTap
+        let lostRaw = permissions.inputMonitoringGranted && !updated.inputMonitoringGranted
         permissions = updated
-        if hadAuth && !updated.isAuthorizedForActiveTap {
+        if lostRaw {
+            hidBuffer.clear()
+            hidppTracker.clear()
+        }
+        if hadAuth && !updated.isReadyForActiveTap {
             invalidate(reason: .permissionRevoked)
         } else {
             recomputeOperationalState()
@@ -339,7 +357,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         guard !isSuspended,
               calibration == nil,
               preferences.isEnabled,
-              permissions.isAuthorizedForActiveTap,
+              permissions.isReadyForActiveTap,
               let saved = preferences.autoRebindCalibration,
               saved.nativeZoomVerified,
               saved.postDestination == preferences.postDestination else {
@@ -358,7 +376,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             break
         case .hidppThumbWheelCorrelation:
             // Require a freshly verified live driver PID (never fall back to a stale saved PID).
-            guard permissions.inputMonitoringGranted,
+            guard permissions.inputMonitoringGranted, permissions.inputMonitoringReady,
                   saved.hidppDeviceIndex != nil,
                   saved.hidppFeatureIndex != nil,
                   let pid = verifiedDriverPID,
@@ -367,7 +385,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             }
             resolvedDriverPID = pid
         case .boundedHIDCorrelation:
-            guard permissions.inputMonitoringGranted else { return false }
+            guard permissions.inputMonitoringGranted, permissions.inputMonitoringReady else { return false }
         }
 
         let candidates = connectedDevices.values.filter { dev in
@@ -427,10 +445,12 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         hidppTracker.clear()
         lastDirectHorizontalEmitNs = 0
         lastSyntheticHorizontalEmitNs = 0
+        verticalDriverPID = nil
 
         switch reason {
         case .userDisabled:
             preferences.isEnabled = false
+            preferences.verticalCompatibilityEnabled = false
             operationalState = .disabled
         case .userChangedDevice:
             calibration = nil
@@ -463,7 +483,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             // Clear stale active calibration on permission revocation so WheelSee
             // rearms only after fresh verified live device identity on re-grant.
             calibration = nil
-            operationalState = .permissionRequired(permissions)
+            recomputeOperationalState()
         case .tapDisabledRepeatedly:
             preferences.isEnabled = false
             operationalState = .error("Event tap disabled repeatedly by macOS; paused safely")
@@ -507,7 +527,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         hidppTracker.clear()
         lastDirectHorizontalEmitNs = 0
         lastSyntheticHorizontalEmitNs = 0
-        guard permissions.isAuthorizedForActiveTap else {
+        guard permissions.isReadyForActiveTap else {
             invalidate(reason: .permissionRevoked)
             return false
         }
@@ -564,6 +584,56 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         hidppTracker.invalidateSlot(registryEntryID: registryEntryID, deviceIndex: deviceIndex)
     }
 
+    /// Independent, opt-in compatibility route. Only a previously calibrated
+    /// HID++ selected receiver and freshly verified unique Options+ agent qualify.
+    public mutating func updateVerticalDriverPID(_ pid: Int32?) {
+        if verticalDriverPID != pid { hidBuffer.clear() }
+        verticalDriverPID = pid
+    }
+
+    private var verticalRegistryID: UInt64? {
+        guard preferences.verticalCompatibilityEnabled, !isSuspended,
+              permissions.accessibilityGranted, permissions.inputMonitoringGranted,
+              permissions.inputMonitoringReady,
+              let pid = verticalDriverPID, pid > 0,
+              let saved = preferences.autoRebindCalibration,
+              saved.attributionMode == .hidppThumbWheelCorrelation,
+              saved.nativeZoomVerified else { return nil }
+        var match: UInt64?
+        for device in connectedDevices.values where !device.isBuiltInOrTrackpad
+            && device.vendorID == saved.vendorID && device.productID == saved.productID
+            && device.transport == saved.transport {
+            if match != nil { return nil }
+            match = device.registryEntryID
+        }
+        return match
+    }
+
+    public var isVerticalCompatibilityReady: Bool { verticalRegistryID != nil }
+
+    /// One raw same-device vertical observation authorizes at most one fresh
+    /// synthetic driver vertical frame. Unknown/mixed/gesture-tail/momentum
+    /// routes are never retargeted. The native adapter still must prove location.
+    public mutating func claimVerticalCompatibility(_ snapshot: ScrollEventSnapshot) -> Bool {
+        guard let pid = verticalDriverPID, snapshot.sourceProcessID == pid,
+              let target = verticalRegistryID, let slot = preferences.autoRebindCalibration?.hidppDeviceIndex,
+              snapshot.senderID == 0 || connectedDevices[target]?.senderRegistryIDs.contains(snapshot.senderID) == true,
+              snapshot.userData != WheelSeeEventConstants.originMarker,
+              snapshot.eventTypeField55 != WheelSeeEventConstants.nativeZoomEventType,
+              snapshot.eventTypeField55 != WheelSeeEventConstants.gestureEventType,
+              snapshot.hasNonZeroVerticalAxis, !snapshot.hasNonZeroHorizontalAxis,
+              !snapshot.hasNonZeroTertiaryAxis, !snapshot.modifiers.hasBlockingModifier,
+              snapshot.fixedPtAxis1.isFinite, snapshot.fixedPtAxis2.isFinite, snapshot.fixedPtAxis3.isFinite,
+              snapshot.momentumPhase == 0, snapshot.scrollPhase == 0 || snapshot.scrollPhase == 1,
+              !hidBuffer.hasConcurrentOtherDeviceActivity(excluding: target, at: snapshot.timestampNs,
+                  silenceWindowNs: otherDeviceSilenceWindowNs),
+              !hidppTracker.hasConcurrentOtherDeviceActivity(excludingRegistryID: target,
+                  excludingDeviceIndex: slot, at: snapshot.timestampNs,
+                  silenceWindowNs: otherDeviceSilenceWindowNs) else { return false }
+        return hidBuffer.consumeMatchingSample(targetRegistryID: target, axis: .vertical,
+            at: snapshot.timestampNs, maxAgeNs: hidCorrelationWindowNs) != nil
+    }
+
     public mutating func recomputeOperationalState() {
         if !preferences.isEnabled {
             operationalState = .disabled
@@ -575,6 +645,10 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         }
         if !permissions.isAuthorizedForActiveTap {
             operationalState = .permissionRequired(permissions)
+            return
+        }
+        if permissions.requiredMonitoringUnavailable {
+            operationalState = .monitoringUnavailable
             return
         }
         guard let cal = calibration else {

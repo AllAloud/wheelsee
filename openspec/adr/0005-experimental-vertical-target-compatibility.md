@@ -1,0 +1,7 @@
+# ADR 0005 — Independent experimental Logitech vertical target compatibility
+
+Status: Owner-approved trial, physical acceptance pending (2026-12-30).
+
+The owner established Logitech Options+ as the cause of wrong-target scrolling while macOS Zoom is active. The original narrow horizontal-zoom isolation contract remains the default. A separate disabled-by-default setting may trial a location-only return copy for a fresh pure vertical event with positive selected receiver and driver attribution, current pointer reference agreement, and a meaningful coordinate mismatch. Do not rewrite deltas, phases, momentum, timestamps, flags or provenance; never repost, synthesize pointer movement, cancel genuine momentum or change driver/system settings. Existing emergency disable and quit end all interception. Independent horizontal disable leaves ordinary horizontal scrolling intact even if the vertical trial is explicitly on.
+
+No public magnification-state/target-latch API has been established. The trial does not guess screen transforms or promise correction if the event point is already accurate or the target is latched before the session tap. Runtime defaults remain pass-through and the compatibility feature must be disclosed as experimental until actual dogfood evidence. Permission repair is user-mediated, not a reason to weaken privacy isolation or signing requirements. This ADR is a narrowly specified exception to ADR 0003's default non-target route; all uncertain and unrelated inputs remain unchanged.

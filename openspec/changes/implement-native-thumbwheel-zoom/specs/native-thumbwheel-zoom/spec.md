@@ -16,11 +16,11 @@ WheelSee SHALL translate a qualified selected physical horizontal thumbwheel int
 - **THEN** WheelSee passes through affected input, reports unavailable status and does not substitute a different kind of zoom
 
 ### Requirement: Positive selected-device attribution and isolation
-WheelSee MUST intercept only unambiguously attributable horizontal wheel events from an explicitly selected, calibrated device. Device name, last-active device, driver PID or horizontal axis alone SHALL NOT suffice.
+The native horizontal zoom route MUST intercept only unambiguously attributable horizontal wheel events from an explicitly selected, calibrated device. The separately defined optional experimental vertical compatibility trial is off by default and has its own strictly constrained location-only contract. Device name, last-active device, driver PID or horizontal axis alone SHALL NOT suffice.
 
 #### Scenario: Non-target input
 - **WHEN** the user scrolls the main wheel, trackpad or another mouse, uses ordinary modifier+scroll, or produces shifted vertical or mixed-axis input
-- **THEN** the original event flows unchanged and WheelSee does not generate zoom
+- **THEN** the original event flows unchanged by the horizontal zoom route and WheelSee does not generate zoom; only the separate explicit vertical trial MAY return a qualifying fresh location-only copy under its independent contract
 
 #### Scenario: Driver synthesis and concurrent input
 - **WHEN** Logitech software or another input-producing process synthesizes horizontal scroll with missing sender identity, or sources overlap
@@ -38,8 +38,8 @@ WheelSee SHALL expose accessible status, explicit activation and deactivation, s
 - **THEN** normal input remains unaffected and the UI explains the prerequisite using accessible labels and keyboard-operable controls
 
 #### Scenario: Disable or quit
-- **WHEN** the user disables or quits WheelSee
-- **THEN** interception stops, transient state is cleared and the ordinary horizontal wheel behavior resumes without changing system Zoom or driver preferences
+- **WHEN** the user disables the horizontal zoom route or quits WheelSee
+- **THEN** horizontal interception stops, transient state is cleared and ordinary horizontal wheel behavior resumes without changing system Zoom or driver preferences; emergency disable and quit stop every opt-in route
 
 #### Scenario: Sensitivity and direction settings
 - **WHEN** the user changes the sensitivity or direction of the selected wheel

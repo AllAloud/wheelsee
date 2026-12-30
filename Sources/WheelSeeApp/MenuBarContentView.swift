@@ -86,7 +86,18 @@ struct MenuBarContentView: View {
                     : "Turns native thumbwheel zoom on or off."
             )
 
-            if controller.preferences.isEnabled {
+            Toggle("Fix Logitech vertical scroll target (experimental)", isOn: Binding(
+                get: { controller.preferences.verticalCompatibilityEnabled },
+                set: { controller.setVerticalCompatibilityEnabled($0) }
+            ))
+            .accessibilityHint("Optional driver compatibility trial for zoom users. Only corrects confirmed misplaced fresh vertical events. Preserves natural momentum. Off by default.")
+            if controller.preferences.verticalCompatibilityEnabled {
+                Text(controller.verticalCompatibilityActive
+                    ? "Compatibility trial active. Turn off immediately if vertical scrolling worsens."
+                    : "Requires a uniquely calibrated Options+ mouse and both permissions. Normal scroll is unchanged.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if controller.preferences.isEnabled || controller.preferences.verticalCompatibilityEnabled {
                 Button(role: .destructive) {
                     controller.disableImmediately()
                 } label: {
@@ -97,17 +108,10 @@ struct MenuBarContentView: View {
                 .accessibilityHint("Immediately stops all scroll interception and restores normal horizontal scrolling.")
             }
 
-            if !controller.permissions.accessibilityGranted {
-                HStack(spacing: 8) {
-                    Button("Request Accessibility") {
-                        _ = PermissionService.requestAccessibilityPermissionPrompt()
-                        controller.refreshPermissions()
-                    }
-                    Button("Open Settings") {
-                        PermissionService.openAccessibilitySettings()
-                    }
-                }
-                .font(.caption)
+            if controller.permissions.missingAccessibility
+                || controller.permissions.missingRequiredInputMonitoring
+                || controller.permissions.requiredMonitoringUnavailable {
+                PermissionRecoveryControls(controller: controller)
             }
         }
     }
@@ -274,9 +278,11 @@ struct MenuBarContentView: View {
                     Text("Observed input: \(report.selectedHIDHorizontal) selected HID horizontal, \(report.selectedHIDVertical) vertical, \(report.selectedHIDPPReports) selected HID++ reports (\(report.selectedHIDPPRotations) rotations).")
                         .font(.caption2)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("Test: \(report.seen) seen, \(report.zoomPosted) zoom posts, \(report.consumed) consumed, \(report.neutralized) zeroed copies, \(report.original) original (\(report.horizontalOriginal) horizontal, \(report.verticalOrMixedOriginal) vertical/mixed, \(report.momentumOriginal) momentum), \(report.copyFailed) copy failures, \(report.emitFailed) emit failures, \(report.cancelledBeforeRoute) cancelled.")
+                    Text("Test: \(report.seen) seen, \(report.zoomPosted) zoom posts, \(report.consumed) consumed, \(report.neutralized) zeroed copies, \(report.verticalLocationCorrected) vertical location corrections, \(report.original) original (\(report.horizontalOriginal) horizontal, \(report.verticalOrMixedOriginal) vertical/mixed, \(report.momentumOriginal) momentum), \(report.copyFailed) copy failures, \(report.emitFailed) emit failures, \(report.cancelledBeforeRoute) cancelled.")
                         .font(.caption2)
                         .fixedSize(horizontal: false, vertical: true)
+                    Text("Vertical pointer deviation (near ≤16 points / 17–64 / >64 / stale): verified driver \(report.driverVerticalLocation.near)/\(report.driverVerticalLocation.intermediate)/\(report.driverVerticalLocation.far)/\(report.driverVerticalLocation.staleOrInvalid); other sources \(report.otherVerticalLocation.near)/\(report.otherVerticalLocation.intermediate)/\(report.otherVerticalLocation.far)/\(report.otherVerticalLocation.staleOrInvalid).")
+                        .font(.caption2).fixedSize(horizontal: false, vertical: true)
                     ForEach(PassThroughReason.allCases.filter { report.reasons[$0, default: 0] > 0 }, id: \.self) { reason in
                         Text("\(reason.rawValue): \(report.reasons[reason, default: 0])")
                             .font(.caption2)
@@ -308,7 +314,7 @@ struct MenuBarContentView: View {
     private var footerActions: some View {
         HStack {
             Button("Refresh") {
-                controller.refreshPermissions()
+                controller.refreshPermissions(userInitiated: true)
             }
             .font(.caption)
 
@@ -323,12 +329,13 @@ struct MenuBarContentView: View {
     }
 
     private var statusColor: Color {
+        if controller.needsPermissionRecovery { return .orange }
         switch controller.operationalState {
         case .active:
             return .green
         case .disabled, .awaitingCalibration:
             return .secondary
-        case .permissionRequired, .deviceUnavailable:
+        case .permissionRequired, .deviceUnavailable, .monitoringUnavailable:
             return .orange
         case .routeUnqualified, .error:
             return .red

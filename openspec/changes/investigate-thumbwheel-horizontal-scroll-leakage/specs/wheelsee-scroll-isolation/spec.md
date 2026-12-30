@@ -37,13 +37,13 @@ WheelSee SHALL require deterministic routing regressions and attended supported-
 
 ### Requirement: Gesture generation and vertical momentum isolation
 
-WheelSee SHALL preserve genuine vertical/mixed/momentum events and never synthesize cancellation or pointer movement. A new pure horizontal gesture MAY follow earlier raw vertical activity only with positively attributed, fresh, newly begun thumb rotation and a matching driver begin envelope, under the existing bounded correlation policy.
+The default horizontal zoom route SHALL preserve genuine vertical/mixed/momentum events and never synthesize cancellation or pointer movement. Only the separate explicit `wheelsee-vertical-target-compatibility` trial MAY return a qualifying location-only vertical copy. A new pure horizontal gesture MAY follow earlier raw vertical activity only with positively attributed, fresh, newly begun thumb rotation and a matching driver begin envelope, under the existing bounded correlation policy.
 
 #### Scenario: Deliberate thumbwheel begins while earlier vertical momentum persists
 - **WHEN** the selected calibrated receiver reports a fresh nonzero thumbwheel gesture beginning after the last same-device vertical raw observation, and the verified driver supplies a matching pure horizontal non-momentum begin
 - **THEN** that earlier vertical observation alone SHALL NOT veto the zoom
 - **AND** subsequent change frames require the admitted beginning and still-valid correlation evidence
-- **AND** all real vertical/mixed/momentum input SHALL pass through unchanged
+- **AND** all real vertical/mixed/momentum input SHALL pass through unchanged by the horizontal zoom route
 
 #### Scenario: Ambiguity or later vertical activity
 - **WHEN** the new gesture cannot be proven, a later vertical observation occurs, another device is concurrent, or genuine scroll momentum is marked
@@ -54,3 +54,27 @@ WheelSee SHALL preserve genuine vertical/mixed/momentum events and never synthes
 - **WHEN** attended testing detects vertical suppression, target mismatch or delayed native zoom
 - **THEN** the receipt SHALL distinguish driver/OS latching, missing driver event, classify/route passthrough and unacknowledged native zoom delivery using aggregate routing and owned-pane observations
 - **AND** no physical fix SHALL be claimed from synthetic tests alone
+
+### Requirement: User-mediated permission recovery after an update
+
+WheelSee SHALL independently inspect current-process Accessibility and raw Input Monitoring authorization, distinguish raw monitoring availability from permission denial, and preserve saved calibration while failing open if required access is unavailable.
+
+#### Scenario: Updated application loses only raw Input Monitoring access
+- **WHEN** an already enabled correlated configuration launches or resumes with Accessibility granted but either CoreGraphics or IOHID listen access denied/unknown
+- **THEN** normal input SHALL remain unchanged and active interception SHALL remain disarmed
+- **AND** the app SHALL show specific accessible repair and recheck controls without silently resetting or repeatedly prompting for permissions
+- **AND** fresh successful permissions, live monitoring and unambiguous rebind SHALL be required before activation
+
+#### Scenario: Permission granted but device monitor cannot start
+- **WHEN** the permission API checks report grant but the raw observer cannot open
+- **THEN** the app SHALL report unavailable live monitoring separately from missing permission and disconnected mouse
+- **AND** it SHALL bound automatic recovery attempts, allow an explicit retry, and keep normal input unchanged
+
+#### Scenario: Direct device attribution
+- **WHEN** the selected, calibrated direct sender does not require raw input observation
+- **THEN** the app SHALL NOT require optional Input Monitoring or attempt raw-device access without grant
+
+#### Scenario: Vertical wrong target diagnostic
+- **WHEN** a user opts into local scroll routing investigation
+- **THEN** bounded fresh-vertical event vs cursor deviation buckets MAY be recorded without absolute locations, source identifiers, event history or content
+- **AND** no event SHALL be retargeted by the diagnostic; uncertain or genuine momentum behavior SHALL remain unchanged

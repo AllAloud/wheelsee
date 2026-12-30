@@ -40,6 +40,7 @@ public final class WheelSeeController: ObservableObject {
     @Published public private(set) var activeCalibration: SelectedDeviceCalibration?
     @Published public private(set) var counters: ClassificationCounters = ClassificationCounters()
     @Published public private(set) var lastHorizontalPassThroughReason: PassThroughReason?
+    @Published public private(set) var verticalCompatibilityActive = false
     @Published public private(set) var routingDiagnosticsActive = false
     @Published public private(set) var routingDiagnosticsReport: ScrollRoutingDiagnostics?
     @Published public private(set) var latencySummary: LatencyHistogram.Summary = LatencyHistogram().summary()
@@ -48,7 +49,19 @@ public final class WheelSeeController: ObservableObject {
     @Published public private(set) var spiSelfCheckPassed: Bool
     @Published public private(set) var senderBridgeAvailable: Bool
 
+    public var needsPermissionRecovery: Bool {
+        (preferences.isEnabled || preferences.verticalCompatibilityEnabled)
+            && (!permissions.isAuthorizedForActiveTap || permissions.requiredMonitoringUnavailable)
+    }
+
+    private var anyRouteReady: Bool {
+        engineStorage.withLock { $0.engine.operationalState.isActive || $0.engine.isVerticalCompatibilityReady }
+    }
+
     public var statusTitleForUI: String {
+        if needsPermissionRecovery {
+            return permissions.isAuthorizedForActiveTap ? "Device Monitoring Unavailable" : "Permission Required"
+        }
         if operationalState == .awaitingCalibration, preferences.autoRebindCalibration != nil {
             return "Waiting for Mouse"
         }
@@ -56,6 +69,11 @@ public final class WheelSeeController: ObservableObject {
     }
 
     public var statusDescriptionForUI: String {
+        if needsPermissionRecovery {
+            return permissions.isAuthorizedForActiveTap
+                ? OperationalState.monitoringUnavailable.statusDescription
+                : OperationalState.permissionRequired(permissions).statusDescription
+        }
         if let saved = preferences.autoRebindCalibration,
            let version = saved.osVersionString, version != NativeZoomAdapter.currentOSVersionString {
             return "macOS changed. Verify screen zoom once more before enabling."
@@ -71,6 +89,7 @@ public final class WheelSeeController: ObservableObject {
     private var zoomAdapter: NativeZoomAdapter
     private let lifecycleMonitor = SystemLifecycleMonitor()
     private var hidMonitor: HIDDeviceMonitor?
+    private var inputMonitorRecovery = InputMonitorRecoveryPolicy()
     private var scrollTap: ScrollEventTap?
     private var permissionTimer: Timer?
     private var wakeRecoveryTask: Task<Void, Never>?
@@ -103,7 +122,8 @@ public final class WheelSeeController: ObservableObject {
         initialPrefs.isEnabled = canAutoRebind
         initialPrefs.postDestination = effectiveLocation.destination
         initialPrefs.launchAtLogin = LoginItemController.isEnabled
-        let requiresIM = canAutoRebind && (savedMode == .hidppThumbWheelCorrelation || savedMode == .boundedHIDCorrelation)
+        let requiresIM = (canAutoRebind || loaded.verticalCompatibilityEnabled)
+            && (savedMode == .hidppThumbWheelCorrelation || savedMode == .boundedHIDCorrelation)
         let perms = PermissionService.currentSnapshot(inputMonitoringRequired: requiresIM)
         let initialEngine = ZoomClassifierEngine(preferences: initialPrefs, permissions: perms)
 
@@ -185,9 +205,9 @@ public final class WheelSeeController: ObservableObject {
                     }
                 }
             )
-            _ = monitor.start()
             self.hidMonitor = monitor
-            handleDevicesChanged(monitor.currentDevices())
+            refreshPermissions()
+            refreshConnectedDevicesIfNeeded()
         }
 
         lifecycleMonitor.start { [weak self] reason in
@@ -257,7 +277,14 @@ public final class WheelSeeController: ObservableObject {
 
     public func setEnabled(_ enabled: Bool) {
         if !enabled {
-            disableImmediately()
+            if preferences.verticalCompatibilityEnabled {
+                var updated = preferences
+                updated.isEnabled = false
+                engineStorage.withLock { $0.engine.updatePreferences(updated) }
+                syncPublishedState()
+                preferencesStore.save(preferences)
+                refreshPermissions()
+            } else { disableImmediately() }
             return
         }
 
@@ -276,7 +303,8 @@ public final class WheelSeeController: ObservableObject {
         let mode = updated.autoRebindCalibration?.attributionMode ?? activeCalibration?.attributionMode
         let verifiedDriverPID = mode == .hidppThumbWheelCorrelation ? Self.resolveUniqueVerifiedOptionsPlusAgentPID() : nil
         let livePermissions = PermissionService.currentSnapshot(
-            inputMonitoringRequired: mode == .boundedHIDCorrelation || mode == .hidppThumbWheelCorrelation
+            inputMonitoringRequired: mode == .boundedHIDCorrelation || mode == .hidppThumbWheelCorrelation,
+            inputMonitoringReady: hidMonitor?.isLiveHIDMonitoring == true
         )
         engineStorage.withLock { bundle in
             bundle.engine.updatePreferences(updated)
@@ -289,7 +317,7 @@ public final class WheelSeeController: ObservableObject {
         }
         syncPublishedState()
 
-        if operationalState.isActive {
+        if anyRouteReady {
             ensureScrollTapRunning(mode: .active)
         } else if !calibrationProgress.isCapturing {
             scrollTap?.stop()
@@ -297,6 +325,23 @@ public final class WheelSeeController: ObservableObject {
         }
         preferencesStore.save(preferences)
         scheduleRecoveryIfNeeded()
+    }
+
+    public func setVerticalCompatibilityEnabled(_ enabled: Bool) {
+        var updated = preferences
+        updated.verticalCompatibilityEnabled = enabled
+        engineStorage.withLock { bundle in
+            bundle.engine.updatePreferences(updated)
+            if !enabled { bundle.engine.updateVerticalDriverPID(nil) }
+        }
+        syncPublishedState()
+        preferencesStore.save(preferences)
+        refreshPermissions(userInitiated: enabled)
+        if !anyRouteReady && !calibrationProgress.isCapturing {
+            scrollTap?.stop()
+            scrollTap = nil
+            syncPublishedState()
+        }
     }
 
     public func setDirection(_ direction: ZoomDirection) {
@@ -548,12 +593,21 @@ public final class WheelSeeController: ObservableObject {
             return false
         }
 
+        let needsRaw = cal.attributionMode != .directSenderID
+        let livePermissions = PermissionService.currentSnapshot(inputMonitoringRequired: needsRaw,
+            inputMonitoringReady: hidMonitor?.isLiveHIDMonitoring == true)
+        guard livePermissions.isReadyForActiveTap else {
+            calibrationProgress.statusMessage = "Required permissions or live mouse monitoring changed. Recheck access and retry."
+            refreshPermissions()
+            return false
+        }
         scrollTap?.stop()
         scrollTap = nil
 
         engineStorage.withLock { bundle in
             bundle.calibrationGeneration &+= 1
             bundle.calibrationAccumulator = nil
+            bundle.engine.updatePermissions(livePermissions)
             bundle.engine.applyCalibration(cal)
             if enableImmediately {
                 var prefs = bundle.engine.preferences
@@ -586,39 +640,71 @@ public final class WheelSeeController: ObservableObject {
 
         // Re-check permissions immediately so Input Monitoring is enforced for correlated modes.
         refreshPermissions()
-        if operationalState.isActive {
+        if anyRouteReady {
             ensureScrollTapRunning(mode: .active)
         }
         return true
     }
 
-    public func refreshPermissions() {
-        let previouslyHadIM = permissions.inputMonitoringGranted
-        let previouslyAuthorized = permissions.isAuthorizedForActiveTap
+    /// Read-only checks run on lifecycle/timer; only explicit UI actions request
+    /// permissions or retry a previously failed granted-but-unavailable monitor.
+    public func refreshPermissions(userInitiated: Bool = false) {
+        let before = permissions
         let requiresIM: Bool = engineStorage.withLock { bundle in
             let activeMode = bundle.engine.calibration?.attributionMode
-            let savedMode = bundle.engine.preferences.isEnabled
-                ? bundle.engine.preferences.autoRebindCalibration?.attributionMode
-                : nil
+            let savedMode = (bundle.engine.preferences.isEnabled || bundle.engine.preferences.verticalCompatibilityEnabled)
+                ? bundle.engine.preferences.autoRebindCalibration?.attributionMode : nil
             let effectiveMode = activeMode ?? savedMode
             return effectiveMode == .boundedHIDCorrelation || effectiveMode == .hidppThumbWheelCorrelation
         }
-        let perms = PermissionService.currentSnapshot(inputMonitoringRequired: requiresIM)
-        if !perms.accessibilityGranted && calibrationProgress.isCapturing {
+        func snapshot() -> PermissionSnapshot {
+            PermissionService.currentSnapshot(inputMonitoringRequired: requiresIM,
+                inputMonitoringReady: hidMonitor?.isLiveHIDMonitoring == true)
+        }
+        var perms = snapshot()
+        // Retire any partly captured evidence on loss; optional Input Monitoring
+        // can still be declined before starting a direct-sender calibration.
+        let capturePermissionLost = !perms.accessibilityGranted
+            || (before.inputMonitoringGranted && !perms.inputMonitoringGranted)
+        if capturePermissionLost && (calibrationProgress.isCapturing || calibrationProgress.attributionReady) {
             scrollTap?.stop()
             scrollTap = nil
             engineStorage.withLock { bundle in
                 bundle.calibrationGeneration &+= 1
                 bundle.calibrationAccumulator = nil
+                bundle.recentHIDPPSamples.removeAll(keepingCapacity: true)
             }
             calibrationProgress.isCapturing = false
             calibrationProgress.attributionReady = false
             calibrationProgress.nativeZoomTestSent = false
-            calibrationProgress.statusMessage = "Accessibility permission changed. Allow access, then retry."
+            calibrationProgress.statusMessage = "Mouse permissions changed. Allow required access, then retry the wheel check."
         }
-        let suspended: Bool = engineStorage.withLock { bundle in
+        let suspended = engineStorage.withLock { bundle -> Bool in
             bundle.engine.updatePermissions(perms)
             return bundle.engine.isSuspended
+        }
+        if !perms.isReadyForActiveTap && !calibrationProgress.isCapturing {
+            scrollTap?.stop()
+            scrollTap = nil
+        }
+        if let monitor = hidMonitor, !suspended || !perms.inputMonitoringGranted {
+            let topologyChanged = !monitor.isLiveHIDMonitoring && perms.inputMonitoringGranted
+                && HIDDeviceMonitor.enumerateConnectedPointingDevicesReadOnly() != connectedDevices
+            let action = inputMonitorRecovery.next(granted: perms.inputMonitoringGranted,
+                live: monitor.isLiveHIDMonitoring, explicitRetry: userInitiated || topologyChanged)
+            switch action {
+            case .stop:
+                monitor.stop()
+                perms = snapshot()
+                engineStorage.withLock { $0.engine.updatePermissions(perms) }
+            case .start:
+                monitor.stop()
+                _ = monitor.start()
+                perms = snapshot()
+                engineStorage.withLock { $0.engine.updatePermissions(perms) }
+                if perms.inputMonitoringReady { handleDevicesChanged(monitor.currentDevices()) }
+            case .none: break
+            }
         }
         if suspended {
             scrollTap?.stop()
@@ -626,26 +712,24 @@ public final class WheelSeeController: ObservableObject {
             syncPublishedState()
             return
         }
-        // Ensure nonexclusive HID monitoring is live whenever Input Monitoring is granted.
-        if perms.inputMonitoringGranted, let existingHID = hidMonitor, (!previouslyHadIM || !existingHID.isLiveHIDMonitoring) {
-            existingHID.stop()
-            _ = existingHID.start()
-            handleDevicesChanged(existingHID.currentDevices())
-        } else if !previouslyAuthorized && perms.isAuthorizedForActiveTap {
-            // Permission transitioned from revoked -> granted: force fresh live device
-            // discovery & HID++ rediscovery before attempting to rearm.
+        let compatibilityPID = preferences.verticalCompatibilityEnabled && perms.isReadyForActiveTap
+            ? Self.resolveUniqueVerifiedOptionsPlusAgentPID() : nil
+        engineStorage.withLock { $0.engine.updateVerticalDriverPID(compatibilityPID) }
+        if !before.isReadyForActiveTap && perms.isReadyForActiveTap {
             hidMonitor?.rediscoverHIDPPFeatures()
             refreshLiveDeviceSnapshotAndRecover()
         } else {
             refreshConnectedDevicesIfNeeded()
         }
-        if !perms.isAuthorizedForActiveTap && !calibrationProgress.isCapturing {
+        if !perms.isReadyForActiveTap && !calibrationProgress.isCapturing {
             scrollTap?.stop()
             scrollTap = nil
-        } else if perms.isAuthorizedForActiveTap && !calibrationProgress.isCapturing && preferencesBeforeCalibration == nil {
-            let alreadyHealthy = operationalState.isActive && (scrollTap?.isRunning ?? false)
-            if !alreadyHealthy {
-                attemptSafeRecoveryIfEligible()
+        } else if perms.isReadyForActiveTap && !calibrationProgress.isCapturing && preferencesBeforeCalibration == nil {
+            let healthy = anyRouteReady && (scrollTap?.isRunning ?? false)
+            if !healthy { attemptSafeRecoveryIfEligible() }
+            if !anyRouteReady && scrollTap?.isRunning == true {
+                scrollTap?.stop()
+                scrollTap = nil
             }
         }
         syncPublishedState()
@@ -655,6 +739,18 @@ public final class WheelSeeController: ObservableObject {
 
     /// Explicit attended capture, limited to the currently running tap. A replacement
     /// generation never inherits the request or its report automatically.
+    public func repairAccessibility() {
+        _ = PermissionService.requestAccessibilityPermissionPrompt()
+        PermissionService.openAccessibilitySettings()
+        refreshPermissions(userInitiated: true)
+    }
+
+    public func repairInputMonitoring() {
+        _ = PermissionService.requestInputMonitoringPermissionPrompt()
+        PermissionService.openInputMonitoringSettings()
+        refreshPermissions(userInitiated: true)
+    }
+
     public func beginRoutingDiagnostics() {
         guard let tap = scrollTap, tap.isRunning, tap.mode == .active else { return }
         tap.beginRoutingDiagnostics()
@@ -688,6 +784,10 @@ public final class WheelSeeController: ObservableObject {
         let tap = ScrollEventTap(
             mode: mode,
             zoomAdapter: zoomAdapter,
+            diagnosticDriverPID: activeCalibration?.verifiedDriverPID ?? Self.resolveUniqueVerifiedOptionsPlusAgentPID(),
+            verticalCompatibilityHandler: { snapshot in
+                storage.withLock { $0.engine.claimVerticalCompatibility(snapshot) }
+            },
             classifyHandler: { [weak self] snapshot in
                 let (decision, shouldCheck): (ClassificationDecision, Bool) = storage.withLock { bundle in
                     let decision = bundle.engine.classify(snapshot)
@@ -768,6 +868,7 @@ public final class WheelSeeController: ObservableObject {
         )
         if tap.start() {
             self.scrollTap = tap
+            syncPublishedState()
         } else {
             engineStorage.withLock { bundle in
                 if bundle.engine.permissions.isAuthorizedForActiveTap {
@@ -792,6 +893,7 @@ public final class WheelSeeController: ObservableObject {
             for dev in devices {
                 bundle.engine.registerDevice(dev)
             }
+            bundle.engine.updateVerticalDriverPID(bundle.engine.preferences.verticalCompatibilityEnabled ? verifiedDriverPID : nil)
             return bundle.engine.tryAutoRebind(
                 nowUptimeNs: DispatchTime.now().uptimeNanoseconds,
                 currentOSVersion: currentOS,
@@ -814,10 +916,10 @@ public final class WheelSeeController: ObservableObject {
             calibrationProgress.statusMessage = "Mouse disconnected. Reconnect it and retry the wheel check."
         }
         syncPublishedState()
-        if operationalState.isActive && (rebound || scrollTap == nil || !(scrollTap?.isRunning ?? false)) {
+        if anyRouteReady && preferencesBeforeCalibration == nil && (rebound || scrollTap == nil || !(scrollTap?.isRunning ?? false)) {
             ensureScrollTapRunning(mode: .active)
             preferencesStore.save(preferences)
-        } else if !operationalState.isActive && !calibrationProgress.isCapturing {
+        } else if !anyRouteReady && !calibrationProgress.isCapturing {
             scrollTap?.stop()
             scrollTap = nil
         }
@@ -869,14 +971,14 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func scheduleRecoveryIfNeeded() {
-        guard recoveryTask == nil, preferences.isEnabled, preferences.autoRebindCalibration != nil,
-              !operationalState.isActive, preferencesBeforeCalibration == nil,
+        guard recoveryTask == nil, (preferences.isEnabled || preferences.verticalCompatibilityEnabled), preferences.autoRebindCalibration != nil,
+              !anyRouteReady, preferencesBeforeCalibration == nil,
               !engineStorage.withLock({ $0.engine.isSuspended }) else { return }
         recoveryTask = Task { @MainActor [weak self] in
             for delay in [UInt64(150_000_000), 350_000_000, 750_000_000, 1_500_000_000] {
                 do { try await Task.sleep(nanoseconds: delay) } catch { return }
-                guard let self, !Task.isCancelled, self.preferences.isEnabled,
-                      !self.operationalState.isActive, self.preferencesBeforeCalibration == nil,
+                guard let self, !Task.isCancelled, (self.preferences.isEnabled || self.preferences.verticalCompatibilityEnabled),
+                      !self.anyRouteReady, self.preferencesBeforeCalibration == nil,
                       !self.engineStorage.withLock({ $0.engine.isSuspended }) else { break }
                 self.refreshPermissions()
             }
@@ -904,12 +1006,13 @@ public final class WheelSeeController: ObservableObject {
         guard preferencesBeforeCalibration == nil else { return }
         let currentOS = NativeZoomAdapter.currentOSVersionString
         let mode = preferences.autoRebindCalibration?.attributionMode
-        let verifiedDriverPID = preferences.isEnabled && mode == .hidppThumbWheelCorrelation
+        let verifiedDriverPID = (preferences.isEnabled || preferences.verticalCompatibilityEnabled) && mode == .hidppThumbWheelCorrelation
             ? Self.resolveUniqueVerifiedOptionsPlusAgentPID() : nil
         let (suspended, rebound): (Bool, Bool) = engineStorage.withLock { bundle in
             guard !bundle.engine.isSuspended else {
                 return (true, false)
             }
+            bundle.engine.updateVerticalDriverPID(bundle.engine.preferences.verticalCompatibilityEnabled ? verifiedDriverPID : nil)
             let didRebind = bundle.engine.tryAutoRebind(
                 nowUptimeNs: DispatchTime.now().uptimeNanoseconds,
                 currentOSVersion: currentOS,
@@ -923,7 +1026,7 @@ public final class WheelSeeController: ObservableObject {
             scrollTap = nil
             return
         }
-        if operationalState.isActive && (rebound || scrollTap == nil || !(scrollTap?.isRunning ?? false)) {
+        if anyRouteReady && (rebound || scrollTap == nil || !(scrollTap?.isRunning ?? false)) {
             ensureScrollTapRunning(mode: .active)
             if rebound {
                 preferencesStore.save(preferences)
@@ -1065,7 +1168,8 @@ public final class WheelSeeController: ObservableObject {
                 bundle.engine.preferences,
                 bundle.engine.calibration,
                 bundle.engine.counters,
-                bundle.lastHorizontalPassThroughReason
+                bundle.lastHorizontalPassThroughReason,
+                bundle.engine.isVerticalCompatibilityReady
             )
         }
         if operationalState != snap.0 { operationalState = snap.0 }
@@ -1074,5 +1178,7 @@ public final class WheelSeeController: ObservableObject {
         if activeCalibration != snap.3 { activeCalibration = snap.3 }
         if counters != snap.4 { counters = snap.4 }
         if lastHorizontalPassThroughReason != snap.5 { lastHorizontalPassThroughReason = snap.5 }
+        let compatibilityActive = snap.6 && (scrollTap?.isRunning ?? false) && scrollTap?.mode == .active
+        if verticalCompatibilityActive != compatibilityActive { verticalCompatibilityActive = compatibilityActive }
     }
 }

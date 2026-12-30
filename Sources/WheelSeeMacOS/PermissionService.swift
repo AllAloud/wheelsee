@@ -2,18 +2,25 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import IOKit.hidsystem
 import WheelSeeCore
 
 /// Public macOS permission inspection and user-guided System Settings links.
 /// Never alters permissions or system settings silently.
 public enum PermissionService {
-    public static func currentSnapshot(inputMonitoringRequired: Bool = false) -> PermissionSnapshot {
-        let ax = AXIsProcessTrusted()
-        let im = CGPreflightListenEventAccess()
+    public static func currentSnapshot(inputMonitoringRequired: Bool = false,
+                                       inputMonitoringReady: Bool = false) -> PermissionSnapshot {
+        let hidAccess: HIDListenAccess
+        switch IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) {
+        case kIOHIDAccessTypeGranted: hidAccess = .granted
+        case kIOHIDAccessTypeDenied: hidAccess = .denied
+        default: hidAccess = .unknown
+        }
         return PermissionSnapshot(
-            accessibilityGranted: ax,
-            inputMonitoringGranted: im,
-            inputMonitoringRequired: inputMonitoringRequired
+            accessibilityGranted: AXIsProcessTrusted(),
+            cgListenGranted: CGPreflightListenEventAccess(),
+            hidListenAccess: hidAccess, inputMonitoringRequired: inputMonitoringRequired,
+            inputMonitoringReady: inputMonitoringReady
         )
     }
 
@@ -29,7 +36,14 @@ public enum PermissionService {
     /// observation is required).
     @discardableResult
     public static func requestInputMonitoringPermissionPrompt() -> Bool {
-        CGRequestListenEventAccess()
+        // Explicit user action only. Ask through the API used by the actual
+        // raw mouse observer; avoid issuing two prompts for one interaction.
+        if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted {
+            _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+        } else if !CGPreflightListenEventAccess() {
+            _ = CGRequestListenEventAccess()
+        }
+        return currentSnapshot().inputMonitoringGranted
     }
 
     public static func openAccessibilitySettings() {

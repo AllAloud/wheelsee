@@ -17,9 +17,11 @@ final class CalibrationWindowCoordinator: NSObject, NSWindowDelegate {
         super.init()
     }
 
-    func resumeIfPending() {
-        guard store.load() != nil else { return }
+    @discardableResult
+    func resumeIfPending() -> Bool {
+        guard store.load() != nil else { return false }
         show()
+        return true
     }
 
     func show() {

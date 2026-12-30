@@ -7,17 +7,21 @@ import WheelSeeMacOS
 private enum WheelSeeRuntime {
     static let controller = WheelSeeController(autoStart: true)
     static let calibration = CalibrationWindowCoordinator(controller: controller)
+    static let permissionRecovery = PermissionRecoveryCoordinator(controller: controller)
 }
 
 @MainActor
 final class WheelSeeAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // The menu is not necessarily opened after a permission-triggered relaunch.
-        WheelSeeRuntime.calibration.resumeIfPending()
+        if !WheelSeeRuntime.calibration.resumeIfPending() {
+            WheelSeeRuntime.permissionRecovery.showIfNeeded()
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         WheelSeeRuntime.calibration.beginTermination()
+        WheelSeeRuntime.permissionRecovery.beginTermination()
         return .terminateNow
     }
 
@@ -40,7 +44,7 @@ struct WheelSeeApp: App {
             Label {
                 Text("WheelSee")
             } icon: {
-                MenuBarArtwork.image(for: controller.operationalState)
+                MenuBarArtwork.image(for: controller.needsPermissionRecovery ? .permissionRequired(controller.permissions) : controller.operationalState)
             }
             .accessibilityLabel("WheelSee: \(controller.statusTitleForUI)")
         }
@@ -68,7 +72,7 @@ private enum MenuBarArtwork {
         case .disabled:
             artwork = idle
             fallback = "magnifyingglass"
-        case .permissionRequired, .error, .routeUnqualified, .awaitingCalibration, .deviceUnavailable:
+        case .permissionRequired, .error, .routeUnqualified, .awaitingCalibration, .deviceUnavailable, .monitoringUnavailable:
             artwork = attention
             fallback = "exclamationmark.magnifyingglass"
         }

@@ -28,6 +28,7 @@ public final class PreferencesStore: Sendable {
         // Always enforce explicit safety bounds on load.
         return WheelSeePreferences(
             isEnabled: decoded.isEnabled,
+            verticalCompatibilityEnabled: decoded.verticalCompatibilityEnabled,
             direction: decoded.direction,
             sensitivity: decoded.sensitivity,
             launchAtLogin: decoded.launchAtLogin,

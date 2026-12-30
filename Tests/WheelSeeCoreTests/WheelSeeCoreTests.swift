@@ -187,6 +187,109 @@ final class WheelSeeCoreTests: XCTestCase {
         XCTAssertEqual(engine.classify(syntheticThumb(117, phase: 1)), .passThrough(.hidCorrelationAmbiguousConcurrentDevice))
     }
 
+    func testExperimentalVerticalCompatibilityIndependentOptInAndFailOpen() {
+        var engine = makeOptionsPlusEngineForScrollSequence()
+        let fresh = ScrollEventSnapshot(timestampNs: 105_000_000, sourceProcessID: 1234,
+                                      isContinuous: true, scrollPhase: 1, pointAxis1: 6)
+        engine.updateVerticalDriverPID(1234)
+        engine.recordRawHIDSample(RawHIDWheelSample(timestampNs: 100_000_000,
+            registryEntryID: mx4Bluetooth.registryEntryID, axis: .vertical, rawDelta: 2))
+        XCTAssertFalse(engine.claimVerticalCompatibility(fresh), "off by default")
+        var prefs = engine.preferences
+        prefs.isEnabled = false
+        prefs.verticalCompatibilityEnabled = true
+        engine.updatePreferences(prefs)
+        engine.updateVerticalDriverPID(1234)
+        XCTAssertEqual(engine.operationalState, .disabled)
+        XCTAssertTrue(engine.isVerticalCompatibilityReady)
+        engine.recordRawHIDSample(RawHIDWheelSample(timestampNs: 100_000_000,
+            registryEntryID: mx4Bluetooth.registryEntryID, axis: .vertical, rawDelta: 2))
+        for s in [
+            ScrollEventSnapshot(timestampNs: 101_000_000, sourceProcessID: 1234, momentumPhase: 2, pointAxis1: 6),
+            ScrollEventSnapshot(timestampNs: 102_000_000, sourceProcessID: 1234, scrollPhase: 2, pointAxis1: 6),
+            ScrollEventSnapshot(timestampNs: 103_000_000, sourceProcessID: 9999, pointAxis1: 6),
+            ScrollEventSnapshot(timestampNs: 104_000_000, senderID: otherMouse.registryEntryID, sourceProcessID: 1234, pointAxis1: 6),
+            ScrollEventSnapshot(timestampNs: 104_000_000, sourceProcessID: 1234, pointAxis1: 6, pointAxis2: 2),
+            ScrollEventSnapshot(timestampNs: 104_000_000, sourceProcessID: 1234, modifiers: .control, pointAxis1: 6)
+        ] { XCTAssertFalse(engine.claimVerticalCompatibility(s)) }
+        XCTAssertTrue(engine.claimVerticalCompatibility(fresh))
+        XCTAssertFalse(engine.claimVerticalCompatibility(fresh), "one observation, one frame")
+        engine.recordRawHIDSample(RawHIDWheelSample(timestampNs: 200_000_000,
+            registryEntryID: mx4Bluetooth.registryEntryID, axis: .vertical, rawDelta: 2))
+        engine.recordRawHIDSample(RawHIDWheelSample(timestampNs: 201_000_000,
+            registryEntryID: otherMouse.registryEntryID, axis: .vertical, rawDelta: 2))
+        XCTAssertFalse(engine.claimVerticalCompatibility(ScrollEventSnapshot(timestampNs: 205_000_000, sourceProcessID: 1234, pointAxis1: 6)))
+        engine.invalidate(reason: .permissionRevoked)
+        XCTAssertFalse(engine.isVerticalCompatibilityReady)
+    }
+
+    func testVerticalLocationPolicyRequiresVerifiedMeaningfulDeviation() {
+        XCTAssertTrue(VerticalLocationPolicy.isFreshEvent(timestampNs: 1, nowNs: 25_000_001))
+        XCTAssertFalse(VerticalLocationPolicy.isFreshEvent(timestampNs: 1, nowNs: 25_000_002))
+        XCTAssertFalse(VerticalLocationPolicy.isFreshEvent(timestampNs: 0, nowNs: 1))
+        XCTAssertFalse(VerticalLocationPolicy.isFreshEvent(timestampNs: 2, nowNs: 1))
+        XCTAssertTrue(VerticalLocationPolicy.shouldCorrect(eventX: 100, eventY: 50, pointerX: 240, pointerY: 50,
+            referenceMismatchX: 1, referenceMismatchY: -1))
+        XCTAssertFalse(VerticalLocationPolicy.shouldCorrect(eventX: 100, eventY: 50, pointerX: 105, pointerY: 51,
+            referenceMismatchX: 0, referenceMismatchY: 0))
+        XCTAssertFalse(VerticalLocationPolicy.shouldCorrect(eventX: 100, eventY: 50, pointerX: 240, pointerY: 50,
+            referenceMismatchX: 20, referenceMismatchY: 0))
+        XCTAssertFalse(VerticalLocationPolicy.shouldCorrect(eventX: .nan, eventY: 50, pointerX: 240, pointerY: 50,
+            referenceMismatchX: 0, referenceMismatchY: 0))
+    }
+
+    func testUpgradePermissionMismatchAndReadyStateAreIndependent() {
+        var engine = makeOptionsPlusEngineForScrollSequence()
+        let saved = engine.preferences.autoRebindCalibration
+        let missing = PermissionSnapshot(accessibilityGranted: true, cgListenGranted: true,
+            hidListenAccess: .denied, inputMonitoringRequired: true, inputMonitoringReady: true)
+        XCTAssertFalse(missing.inputMonitoringGranted)
+        XCTAssertTrue(missing.missingRequiredInputMonitoring)
+        XCTAssertFalse(missing.inputMonitoringReady)
+        engine.updatePermissions(missing)
+        XCTAssertEqual(engine.operationalState, .permissionRequired(missing))
+        XCTAssertNil(engine.calibration)
+        XCTAssertTrue(engine.preferences.isEnabled)
+        XCTAssertEqual(engine.preferences.autoRebindCalibration, saved)
+        XCTAssertFalse(engine.tryAutoRebind(nowUptimeNs: 2_000, verifiedDriverPID: 1234))
+        let grantedNotReady = PermissionSnapshot(accessibilityGranted: true, cgListenGranted: true,
+            hidListenAccess: .granted, inputMonitoringRequired: true, inputMonitoringReady: false)
+        engine.updatePermissions(grantedNotReady)
+        XCTAssertTrue(grantedNotReady.isAuthorizedForActiveTap)
+        XCTAssertFalse(grantedNotReady.isReadyForActiveTap)
+        XCTAssertEqual(engine.operationalState, .monitoringUnavailable)
+        XCTAssertFalse(engine.tryAutoRebind(nowUptimeNs: 3_000, verifiedDriverPID: 1234))
+        engine.updatePermissions(PermissionSnapshot(accessibilityGranted: true, cgListenGranted: true,
+            hidListenAccess: .granted, inputMonitoringRequired: true, inputMonitoringReady: true))
+        XCTAssertTrue(engine.tryAutoRebind(nowUptimeNs: 4_000, verifiedDriverPID: 1234))
+        XCTAssertEqual(engine.operationalState, .active)
+        // No saved authorization may survive a grant mismatch in the other direction.
+        let missingCG = PermissionSnapshot(accessibilityGranted: true, cgListenGranted: false,
+            hidListenAccess: .granted, inputMonitoringRequired: true, inputMonitoringReady: true)
+        engine.updatePermissions(missingCG)
+        XCTAssertEqual(engine.operationalState, .permissionRequired(missingCG))
+        XCTAssertNil(engine.calibration)
+        // Direct sender mode can continue without optional raw-device access.
+        var direct = makeActiveEngine()
+        direct.updatePermissions(PermissionSnapshot(accessibilityGranted: true, cgListenGranted: false,
+            hidListenAccess: .unknown))
+        XCTAssertEqual(direct.operationalState, .active)
+    }
+
+    func testInputMonitorRecoveryDoesNotPromptOrRestartInLoop() {
+        var policy = InputMonitorRecoveryPolicy()
+        XCTAssertEqual(policy.next(granted: false, live: false), .none)
+        XCTAssertEqual(policy.next(granted: true, live: false), .start)
+        for _ in 0..<100 { XCTAssertEqual(policy.next(granted: true, live: false), .none) }
+        XCTAssertEqual(policy.next(granted: true, live: false, explicitRetry: true), .start)
+        XCTAssertEqual(policy.next(granted: true, live: true), .none)
+        XCTAssertEqual(policy.next(granted: false, live: true), .stop)
+        for _ in 0..<100 { XCTAssertEqual(policy.next(granted: false, live: false), .none) }
+        XCTAssertEqual(policy.next(granted: true, live: false), .start)
+        XCTAssertEqual(policy.next(granted: true, live: true), .none)
+        XCTAssertEqual(policy.next(granted: true, live: false), .start)
+    }
+
     func testBoundedCalibrationRebindsOnlyWithLiveUniqueMouseAndInputMonitoring() {
         var engine = makeActiveEngine(mode: .boundedHIDCorrelation)
         let persisted = engine.preferences

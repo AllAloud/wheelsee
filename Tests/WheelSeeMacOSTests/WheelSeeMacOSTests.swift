@@ -74,8 +74,10 @@ final class WheelSeeMacOSTests: XCTestCase {
         // Verify postDestination persistence (.hid) and backward compatibility when field is absent.
         var hidPrefs = savedPrefs
         hidPrefs.postDestination = .hid
+        hidPrefs.verticalCompatibilityEnabled = true
         XCTAssertTrue(store.save(hidPrefs))
         XCTAssertEqual(store.load().postDestination, .hid)
+        XCTAssertTrue(store.load().verticalCompatibilityEnabled)
 
         let legacyJSON = """
         {"direction":"normal","isEnabled":false,"launchAtLogin":false,"sensitivity":1.5}
@@ -83,6 +85,7 @@ final class WheelSeeMacOSTests: XCTestCase {
         try? legacyJSON.data(using: .utf8)?.write(to: fileURL)
         let decodedLegacy = store.load()
         XCTAssertEqual(decodedLegacy.postDestination, .session)
+        XCTAssertFalse(decodedLegacy.verticalCompatibilityEnabled)
         XCTAssertEqual(decodedLegacy.sensitivity, 1.5, accuracy: 1e-9)
     }
 
@@ -189,6 +192,39 @@ final class WheelSeeMacOSTests: XCTestCase {
         XCTAssertFalse(classified.get())
         XCTAssertFalse(emitted.get())
         tap.stop()
+    }
+
+    func testExperimentalVerticalLocationCopyOnlyChangesLocation() throws {
+        let e = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                                     wheel1: 9, wheel2: 0, wheel3: 0))
+        e.location = CGPoint(x: 100, y: 200)
+        e.setIntegerValueField(.scrollWheelEventScrollPhase, value: 1)
+        e.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
+        let before = ScrollEventTap.snapshotEvent(e, timestampNs: 42)
+        let target = CGPoint(x: 400, y: 200)
+        let copy = try XCTUnwrap(ScrollEventTap.correctedVerticalLocationEvent(e, snapshot: before, target: target))
+        XCTAssertFalse(copy === e)
+        XCTAssertEqual(copy.location, target)
+        XCTAssertEqual(e.location, CGPoint(x: 100, y: 200))
+        XCTAssertEqual(ScrollEventTap.snapshotEvent(copy, timestampNs: 42), before)
+        XCTAssertEqual(copy.timestamp, e.timestamp)
+        XCTAssertEqual(copy.flags, e.flags)
+        e.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 2)
+        XCTAssertNil(ScrollEventTap.correctedVerticalLocationEvent(e,
+            snapshot: ScrollEventTap.snapshotEvent(e, timestampNs: 42), target: target))
+    }
+
+    func testLocationProbeBucketsRejectDelayedOrInvalidSamples() {
+        var counts = VerticalLocationProbeCounts()
+        counts.observe(dx: 1, dy: -1, sampleAgeNs: 1_000_000)
+        counts.observe(dx: 20, dy: 0, sampleAgeNs: 5_000_000)
+        counts.observe(dx: -120, dy: 2, sampleAgeNs: 10_000_000)
+        counts.observe(dx: 900, dy: 1, sampleAgeNs: 20_000_001)
+        counts.observe(dx: .nan, dy: 0, sampleAgeNs: 1)
+        XCTAssertEqual(counts.near, 1)
+        XCTAssertEqual(counts.intermediate, 1)
+        XCTAssertEqual(counts.far, 1)
+        XCTAssertEqual(counts.staleOrInvalid, 2)
     }
 
     func testRoutingDiagnosticPreservesMomentumAndVerticalOriginalIdentity() throws {

@@ -1,3 +1,4 @@
+import AppKit
 import CoreFoundation
 import CoreGraphics
 import CWheelSeeSPI
@@ -6,7 +7,29 @@ import WheelSeeCore
 
 /// Opt-in, in-memory aggregate only. No event sequences, timestamps, identities,
 /// delta values or content are retained. Each active tap generation owns its report.
+public struct VerticalLocationProbeCounts: Equatable, Sendable {
+    public var near: UInt64 = 0
+    public var intermediate: UInt64 = 0
+    public var far: UInt64 = 0
+    public var staleOrInvalid: UInt64 = 0
+
+    /// Stores only displacement buckets, never a pointer position or event history.
+    public mutating func observe(dx: Double, dy: Double, sampleAgeNs: UInt64) {
+        guard dx.isFinite, dy.isFinite, sampleAgeNs <= 20_000_000 else {
+            staleOrInvalid &+= 1
+            return
+        }
+        let displacement = max(abs(dx), abs(dy))
+        if displacement <= 16 { near &+= 1 }
+        else if displacement <= 64 { intermediate &+= 1 }
+        else { far &+= 1 }
+    }
+}
+
 public struct ScrollRoutingDiagnostics: Equatable, Sendable {
+    public var driverVerticalLocation = VerticalLocationProbeCounts()
+    public var otherVerticalLocation = VerticalLocationProbeCounts()
+    public var verticalLocationCorrected: UInt64 = 0
     public var selectedHIDHorizontal: UInt64 = 0
     public var selectedHIDVertical: UInt64 = 0
     public var selectedHIDPPReports: UInt64 = 0
@@ -37,6 +60,7 @@ public struct ScrollRoutingDiagnostics: Equatable, Sendable {
 /// - Fails open immediately on tap disable exhaustion, permission loss, or emit error.
 public final class ScrollEventTap: @unchecked Sendable {
     public typealias EventCallback = @Sendable (ScrollEventSnapshot) -> ClassificationDecision
+    public typealias VerticalCompatibilityHandler = @Sendable (ScrollEventSnapshot) -> Bool
     public typealias DiagnosticObserver = @Sendable (ScrollEventSnapshot) -> Void
     public typealias TapDisabledHandler = @Sendable (UInt64) -> Bool
     public typealias EmitFailureHandler = @Sendable (String) -> Void
@@ -86,12 +110,17 @@ public final class ScrollEventTap: @unchecked Sendable {
     private var state: LifecycleState = .stopped
     private var histogram = LatencyHistogram(capacity: 4096)
     private var routingDiagnostics: ScrollRoutingDiagnostics?
+    private var routingDiagnosticGeneration: UInt64 = 0
+    private var lastLocationProbeNs: UInt64 = 0
+    private var locationProbePending = false
+    private let diagnosticDriverPID: Int32?
     /// Test-only hooks to deterministically exercise start/stop/in-flight cancellation races.
     internal var preCreateDelayForTesting: TimeInterval = 0
     internal var postCreateDelayForTesting: TimeInterval = 0
     internal var emitOverrideForTesting: ((NormalizedZoomDelta) -> NativeZoomEmitResult)?
 
     private let classifyHandler: EventCallback
+    private let verticalCompatibilityHandler: VerticalCompatibilityHandler
     private let diagnosticObserver: DiagnosticObserver?
     private let tapDisabledHandler: TapDisabledHandler
     private let emitFailureHandler: EmitFailureHandler
@@ -99,6 +128,8 @@ public final class ScrollEventTap: @unchecked Sendable {
     public init(
         mode: Mode = .active,
         zoomAdapter: NativeZoomAdapter = NativeZoomAdapter(),
+        diagnosticDriverPID: Int32? = nil,
+        verticalCompatibilityHandler: @escaping VerticalCompatibilityHandler = { _ in false },
         classifyHandler: @escaping EventCallback,
         diagnosticObserver: DiagnosticObserver? = nil,
         tapDisabledHandler: @escaping TapDisabledHandler,
@@ -106,7 +137,9 @@ public final class ScrollEventTap: @unchecked Sendable {
     ) {
         self.mode = mode
         self.zoomAdapter = zoomAdapter
+        self.diagnosticDriverPID = diagnosticDriverPID
         self.classifyHandler = classifyHandler
+        self.verticalCompatibilityHandler = verticalCompatibilityHandler
         self.diagnosticObserver = diagnosticObserver
         self.tapDisabledHandler = tapDisabledHandler
         self.emitFailureHandler = emitFailureHandler
@@ -364,18 +397,67 @@ public final class ScrollEventTap: @unchecked Sendable {
     }
 
     public func beginRoutingDiagnostics() {
-        lock.withLock { routingDiagnostics = ScrollRoutingDiagnostics() }
+        lock.withLock {
+            routingDiagnosticGeneration &+= 1
+            lastLocationProbeNs = 0
+            locationProbePending = false
+            routingDiagnostics = ScrollRoutingDiagnostics()
+        }
     }
 
     public func endRoutingDiagnostics() -> ScrollRoutingDiagnostics? {
         lock.withLock {
-            defer { routingDiagnostics = nil }
+            defer {
+                routingDiagnosticGeneration &+= 1
+                locationProbePending = false
+                routingDiagnostics = nil
+            }
             return routingDiagnostics
         }
     }
 
+    /// Read-only opt-in probe: sample one fresh non-momentum vertical event per
+    /// 100 ms, compare its AppKit-compatible location to the current pointer on
+    /// the main actor. No synchronous window/AX queries, event mutation or repost.
+    private func sampleVerticalLocation(_ event: CGEvent, _ snapshot: ScrollEventSnapshot) {
+        guard snapshot.hasNonZeroVerticalAxis, !snapshot.hasNonZeroHorizontalAxis,
+              !snapshot.hasNonZeroTertiaryAxis, snapshot.momentumPhase == 0, snapshot.scrollPhase == 0 || snapshot.scrollPhase == 1,
+              !snapshot.modifiers.hasBlockingModifier,
+              snapshot.userData != WheelSeeEventConstants.originMarker,
+              snapshot.eventTypeField55 != WheelSeeEventConstants.nativeZoomEventType else { return }
+        let ticket = lock.withLock { () -> UInt64? in
+            guard routingDiagnostics != nil, !locationProbePending,
+                  lastLocationProbeNs == 0 || (snapshot.timestampNs >= lastLocationProbeNs
+                      && snapshot.timestampNs - lastLocationProbeNs >= 100_000_000) else { return nil }
+            locationProbePending = true
+            lastLocationProbeNs = snapshot.timestampNs
+            return routingDiagnosticGeneration
+        }
+        guard let ticket else { return }
+        // CGEvent.unflippedLocation uses AppKit's lower-left global coordinate
+        // convention (one-point origin rounding is immaterial to the buckets).
+        let atEvent = event.unflippedLocation
+        let sampleTime = snapshot.timestampNs
+        let driver = snapshot.sourceProcessID > 0 && snapshot.sourceProcessID == diagnosticDriverPID
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let pointer = NSEvent.mouseLocation
+            let now = DispatchTime.now().uptimeNanoseconds
+            let age = now >= sampleTime ? now - sampleTime : UInt64.max
+            self.lock.withLock {
+                guard self.routingDiagnosticGeneration == ticket, self.routingDiagnostics != nil else { return }
+                self.locationProbePending = false
+                if driver {
+                    self.routingDiagnostics?.driverVerticalLocation.observe(dx: Double(pointer.x - atEvent.x), dy: Double(pointer.y - atEvent.y), sampleAgeNs: age)
+                } else {
+                    self.routingDiagnostics?.otherVerticalLocation.observe(dx: Double(pointer.x - atEvent.x), dy: Double(pointer.y - atEvent.y), sampleAgeNs: age)
+                }
+            }
+        }
+    }
+
     private enum RouteOutcome {
-        case original, consumed, neutralized, copyFailed, emitFailed, cancelled
+        case original, consumed, neutralized, verticalCorrected, copyFailed, emitFailed, cancelled
     }
 
     private func recordRoute(_ snapshot: ScrollEventSnapshot, _ outcome: RouteOutcome,
@@ -387,6 +469,7 @@ public final class ScrollEventTap: @unchecked Sendable {
             switch outcome {
             case .consumed: routingDiagnostics?.consumed &+= 1
             case .neutralized: routingDiagnostics?.neutralized &+= 1
+            case .verticalCorrected: routingDiagnostics?.verticalLocationCorrected &+= 1
             default:
                 routingDiagnostics?.original &+= 1
                 if snapshot.hasNonZeroHorizontalAxis { routingDiagnostics?.horizontalOriginal &+= 1 }
@@ -465,6 +548,15 @@ public final class ScrollEventTap: @unchecked Sendable {
         // Belt-and-braces protection at the OS boundary: even if an adapter or
         // injected classifier misbehaves, never transform a mixed/vertical event.
         guard !snapshot.hasNonZeroVerticalOrTertiaryAxis else {
+            sampleVerticalLocation(event, snapshot)
+            // Separate opt-in route. Never mutate or repost the original, and
+            // do not touch momentum, mixed input or uncertain attribution.
+            if Self.isFreshPureVertical(snapshot), verticalCompatibilityHandler(snapshot),
+               let corrected = Self.correctVerticalLocationIfConfirmed(event, snapshot: snapshot),
+               isCurrentRunningGeneration(eventGeneration) {
+                recordRoute(snapshot, .verticalCorrected)
+                return Unmanaged.passRetained(corrected)
+            }
             recordRoute(snapshot, .original, reason: .verticalOrMixedAxis)
             return Unmanaged.passUnretained(event)
         }
@@ -542,6 +634,52 @@ public final class ScrollEventTap: @unchecked Sendable {
         let elapsed = DispatchTime.now().uptimeNanoseconds &- startNs
         lock.withLock { histogram.record(durationNs: elapsed) }
         return result
+    }
+
+    internal static func isFreshPureVertical(_ s: ScrollEventSnapshot) -> Bool {
+        s.hasNonZeroVerticalAxis && !s.hasNonZeroHorizontalAxis && !s.hasNonZeroTertiaryAxis
+            && s.fixedPtAxis1.isFinite && s.fixedPtAxis2.isFinite && s.fixedPtAxis3.isFinite
+            && !s.modifiers.hasBlockingModifier && s.momentumPhase == 0
+            && (s.scrollPhase == 0 || s.scrollPhase == 1)
+            && s.userData != WheelSeeEventConstants.originMarker
+            && s.eventTypeField55 != WheelSeeEventConstants.nativeZoomEventType
+            && s.eventTypeField55 != WheelSeeEventConstants.gestureEventType
+    }
+
+    /// Actual current pointer reference is NSEvent.mouseLocation. An in-memory
+    /// Quartz event supplies a candidate point in the coordinate system of the
+    /// setter, but it is accepted only if its AppKit-compatible position agrees
+    /// with the documented out-of-stream current location. No event is posted.
+    private static func correctVerticalLocationIfConfirmed(_ event: CGEvent, snapshot: ScrollEventSnapshot) -> CGEvent? {
+        let started = DispatchTime.now().uptimeNanoseconds
+        guard VerticalLocationPolicy.isFreshEvent(timestampNs: event.timestamp, nowNs: started),
+              let pointer = CGEvent(source: nil) else { return nil }
+        let quartz = pointer.location
+        let appKitReference = pointer.unflippedLocation
+        let actual = NSEvent.mouseLocation
+        let elapsed = DispatchTime.now().uptimeNanoseconds &- started
+        guard elapsed <= 2_000_000,
+              VerticalLocationPolicy.shouldCorrect(eventX: Double(event.location.x), eventY: Double(event.location.y),
+                  pointerX: Double(quartz.x), pointerY: Double(quartz.y),
+                  referenceMismatchX: Double(actual.x - appKitReference.x),
+                  referenceMismatchY: Double(actual.y - appKitReference.y)) else { return nil }
+        return correctedVerticalLocationEvent(event, snapshot: snapshot, target: quartz)
+    }
+
+    /// Separate pure in-memory native copy check. Preserve every captured scroll
+    /// field, sender/source, flags, timestamp and event type. Only the location
+    /// may change, and failure returns nil so the original passes unchanged.
+    internal static func correctedVerticalLocationEvent(_ event: CGEvent, snapshot: ScrollEventSnapshot,
+                                                        target: CGPoint) -> CGEvent? {
+        guard isFreshPureVertical(snapshot), target.x.isFinite, target.y.isFinite,
+              let copy = event.copy() else { return nil }
+        let before = snapshotEvent(event, timestampNs: snapshot.timestampNs)
+        guard isFreshPureVertical(before) else { return nil }
+        copy.location = target
+        let after = snapshotEvent(copy, timestampNs: snapshot.timestampNs)
+        guard after == before, copy.timestamp == event.timestamp, copy.flags == event.flags,
+              copy.type == event.type, copy.location == target else { return nil }
+        return copy
     }
 
     /// Create a zero-displacement copy while retaining original scroll phase,

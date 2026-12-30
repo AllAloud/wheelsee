@@ -1,24 +1,78 @@
 import Foundation
 
-/// Read-only snapshot of macOS permissions required by WheelSee.
+/// Public IOHID authorization result, independent of the CoreGraphics listen check.
+public enum HIDListenAccess: String, Sendable, Equatable {
+    case granted, denied, unknown
+}
+
+/// Read-only authorization and live readiness for the current process, not a
+/// remembered System Settings toggle or a previous application's signature.
 public struct PermissionSnapshot: Sendable, Equatable {
     public let accessibilityGranted: Bool
-    public let inputMonitoringGranted: Bool
-    /// Input Monitoring is only required if nonexclusive HID observation is active or requested.
+    public let cgListenGranted: Bool
+    public let hidListenAccess: HIDListenAccess
     public let inputMonitoringRequired: Bool
+    public let inputMonitoringReady: Bool
 
-    public init(
-        accessibilityGranted: Bool,
-        inputMonitoringGranted: Bool,
-        inputMonitoringRequired: Bool = false
-    ) {
+    public var inputMonitoringGranted: Bool {
+        cgListenGranted && hidListenAccess == .granted
+    }
+
+    public init(accessibilityGranted: Bool, inputMonitoringGranted: Bool,
+                inputMonitoringRequired: Bool = false) {
+        self.init(accessibilityGranted: accessibilityGranted, cgListenGranted: inputMonitoringGranted,
+                  hidListenAccess: inputMonitoringGranted ? .granted : .denied,
+                  inputMonitoringRequired: inputMonitoringRequired, inputMonitoringReady: inputMonitoringGranted)
+    }
+
+    public init(accessibilityGranted: Bool, cgListenGranted: Bool,
+                hidListenAccess: HIDListenAccess, inputMonitoringRequired: Bool = false,
+                inputMonitoringReady: Bool = false) {
         self.accessibilityGranted = accessibilityGranted
-        self.inputMonitoringGranted = inputMonitoringGranted
+        self.cgListenGranted = cgListenGranted
+        self.hidListenAccess = hidListenAccess
         self.inputMonitoringRequired = inputMonitoringRequired
+        self.inputMonitoringReady = inputMonitoringReady && cgListenGranted && hidListenAccess == .granted
     }
 
     public var isAuthorizedForActiveTap: Bool {
         accessibilityGranted && (!inputMonitoringRequired || inputMonitoringGranted)
+    }
+
+    public var isReadyForActiveTap: Bool {
+        isAuthorizedForActiveTap && (!inputMonitoringRequired || inputMonitoringReady)
+    }
+
+    public var missingAccessibility: Bool { !accessibilityGranted }
+    public var missingRequiredInputMonitoring: Bool { inputMonitoringRequired && !inputMonitoringGranted }
+    public var requiredMonitoringUnavailable: Bool { inputMonitoringRequired && inputMonitoringGranted && !inputMonitoringReady }
+}
+
+/// One noninteractive raw-monitor start per grant/health episode. A failed
+/// start never causes an unlimited retry or permission-prompt loop. An explicit
+/// repair/recheck can retry; reconnect and grant changes can recover naturally.
+public struct InputMonitorRecoveryPolicy: Sendable, Equatable {
+    public enum Action: Sendable, Equatable { case none, start, stop }
+    private var attempted = false
+    private var wasGranted = false
+
+    public init() {}
+
+    public mutating func next(granted: Bool, live: Bool, explicitRetry: Bool = false) -> Action {
+        defer { wasGranted = granted }
+        if !granted {
+            attempted = false
+            return live || wasGranted ? .stop : .none
+        }
+        if live {
+            attempted = false
+            return .none
+        }
+        if !attempted || explicitRetry {
+            attempted = true
+            return .start
+        }
+        return .none
     }
 }
 
@@ -27,6 +81,7 @@ public enum OperationalState: Sendable, Equatable {
     case disabled
     case permissionRequired(PermissionSnapshot)
     case awaitingCalibration
+    case monitoringUnavailable
     case active
     case deviceUnavailable(String)
     case routeUnqualified(String)
@@ -45,6 +100,8 @@ public enum OperationalState: Sendable, Equatable {
             return "Permission Required"
         case .awaitingCalibration:
             return "Needs Calibration"
+        case .monitoringUnavailable:
+            return "Device Monitoring Unavailable"
         case .active:
             return "Active"
         case .deviceUnavailable:
@@ -61,10 +118,15 @@ public enum OperationalState: Sendable, Equatable {
         case .disabled:
             return "WheelSee is turned off. Normal horizontal scrolling passes through unchanged."
         case .permissionRequired(let perms):
-            if !perms.accessibilityGranted {
-                return "Grant Accessibility access in System Settings to enable WheelSee. Normal input is unaffected."
+            if perms.missingAccessibility && perms.missingRequiredInputMonitoring {
+                return "Allow Accessibility and Input Monitoring in System Settings for this version of WheelSee. Normal input is unaffected."
             }
-            return "Grant Input Monitoring access in System Settings for raw mouse observation. Normal input is unaffected."
+            if perms.missingAccessibility {
+                return "Allow Accessibility in System Settings for this version of WheelSee. Normal input is unaffected."
+            }
+            return "Allow Input Monitoring in System Settings for raw mouse observation. Normal input is unaffected."
+        case .monitoringUnavailable:
+            return "Permissions are granted, but live mouse monitoring is not ready. Recheck, reconnect your mouse, or quit and reopen WheelSee. Normal input is unaffected."
         case .awaitingCalibration:
             return "Select your mouse and complete calibration before enabling thumbwheel zoom."
         case .active:
@@ -112,6 +174,7 @@ public enum ZoomPostDestination: String, Codable, Sendable, CaseIterable, Equata
 /// Local-only persisted preferences (never includes serial numbers, telemetry, or credentials).
 public struct WheelSeePreferences: Codable, Sendable, Equatable {
     public var isEnabled: Bool
+    public var verticalCompatibilityEnabled: Bool
     public var direction: ZoomDirection
     public var sensitivity: Double
     public var launchAtLogin: Bool
@@ -124,6 +187,7 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
 
     public init(
         isEnabled: Bool = false,
+        verticalCompatibilityEnabled: Bool = false,
         direction: ZoomDirection = .normal,
         sensitivity: Double = 1.0,
         launchAtLogin: Bool = false,
@@ -133,6 +197,7 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
         autoRebindCalibration: SelectedDeviceCalibration? = nil
     ) {
         self.isEnabled = isEnabled
+        self.verticalCompatibilityEnabled = verticalCompatibilityEnabled
         self.direction = direction
         self.sensitivity = DeltaNormalizer.clampSensitivity(sensitivity)
         self.launchAtLogin = launchAtLogin
@@ -144,6 +209,7 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case isEnabled
+        case verticalCompatibilityEnabled
         case direction
         case sensitivity
         case launchAtLogin
@@ -156,6 +222,7 @@ public struct WheelSeePreferences: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+        self.verticalCompatibilityEnabled = try c.decodeIfPresent(Bool.self, forKey: .verticalCompatibilityEnabled) ?? false
         self.direction = try c.decodeIfPresent(ZoomDirection.self, forKey: .direction) ?? .normal
         let rawSens = try c.decodeIfPresent(Double.self, forKey: .sensitivity) ?? 1.0
         self.sensitivity = DeltaNormalizer.clampSensitivity(rawSens)

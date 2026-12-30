@@ -19,3 +19,14 @@
 - [ ] 4.2 Verify exact unchanged original object for vertical/mixed/momentum (including end envelopes), copy metadata, and successful/failing route counts in native Swift tests. No synthetic cancellation.
 - [ ] 4.3 Run owned fixture hardware matrix (two panes, boundary momentum, pointer-over-target mismatch, selected horizontal leakage) and report actual native zoom/offsets independently of post counts.
 - [ ] 4.4 Independent review of all three symptom dispositions and same-workload release results; HOLD if unknown, ambiguous or hardware evidence missing. No 0.2.0 release authorization implied.
+
+## 5. Permission repair and vertical location evidence (mandatory 0.2.0)
+- [ ] 5.1 Verify public current-process AX/CG/IOHID API checks, permission mismatch and live-monitor readiness state machine, fresh rebind and bounded retry; no automatic permission reset/request on timer.
+- [ ] 5.2 Accessible launch recovery and menu actions, stale-entry manual repair guidance, saved calibration retained; evaluate actual ad-hoc update on owner's machine only with consent, no automatic settings mutation.
+- [ ] 5.3 Verify opt-in pointer deviation categories without absolute coordinates or source identifiers and unchanged vertical events. Owner reports naturally during use; no fabricated physical result.
+- [ ] 5.4 Strict native qualification both architectures and updated release disposition; old reliability witnesses remain required. No publication until owner decides.
+
+## 6. Independent experimental vertical compatibility route
+- [ ] 6.1 Off-by-default persisted opt-in, independent horizontal on/off and shared emergency stop; strictly selected driver/raw vertical event eligibility, no momentum/other-device/ambiguous or stale identity.
+- [ ] 6.2 Deterministic coordinate discrepancy/reference agreement, finite and fresh bounds, native copy readback with only location changed, no repost and unchanged originals on failure.
+- [ ] 6.3 Owner's natural dogfood of opt-in compatibility with existing Options+ and zoom; report actual pane targeting, preserved physical momentum, no horizontal regression. Do not require repeating previously demonstrated Logitech isolation. HOLD release claim if no actual improvement or uncertain behavior.

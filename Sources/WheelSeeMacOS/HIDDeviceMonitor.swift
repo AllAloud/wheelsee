@@ -2,6 +2,7 @@ import CoreFoundation
 import Foundation
 import IOKit
 import IOKit.hid
+import IOKit.hidsystem
 import WheelSeeCore
 
 /// Nonexclusive IOHIDManager observer that discovers pointing devices, caches non-PII
@@ -40,7 +41,7 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
         }
 
         var isLive: Bool {
-            lock.withLock { active && runLoop != nil }
+            lock.withLock { active && runLoop != nil && (managerOpenedLive || !hidppSessionsByDevicePtr.isEmpty) }
         }
 
         func currentDevices() -> [DeviceFingerprint] {
@@ -142,6 +143,15 @@ public final class HIDDeviceMonitor: @unchecked Sendable {
 
     @discardableResult
     public func start() -> Bool {
+        // IOHIDManagerOpen can request privacy access implicitly. Background
+        // discovery must never use it when this process has not been granted access.
+        guard IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted else {
+            stop()
+            let devices = Self.enumerateConnectedPointingDevicesReadOnly()
+            lock.withLock { cachedFallbackDevices = devices }
+            onDevicesChanged(devices)
+            return false
+        }
         let newSession: MonitorSession? = lock.withLock {
             if let existing = activeSession, existing.isLive {
                 return nil

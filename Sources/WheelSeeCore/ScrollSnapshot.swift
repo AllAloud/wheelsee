@@ -99,6 +99,14 @@ public struct ScrollEventSnapshot: Sendable, Equatable {
         self.fixedPtAxis3 = fixedPtAxis3
     }
 
+    public var hasNonZeroVerticalAxis: Bool {
+        lineAxis1 != 0 || pointAxis1 != 0 || (fixedPtAxis1.isFinite && abs(fixedPtAxis1) > 1e-9)
+    }
+
+    public var hasNonZeroTertiaryAxis: Bool {
+        lineAxis3 != 0 || pointAxis3 != 0 || (fixedPtAxis3.isFinite && abs(fixedPtAxis3) > 1e-9)
+    }
+
     public var hasNonZeroVerticalOrTertiaryAxis: Bool {
         let eps = 1e-9
         return lineAxis1 != 0

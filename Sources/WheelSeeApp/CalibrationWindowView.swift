@@ -109,7 +109,8 @@ struct CalibrationWindowView: View {
         .task(id: step) {
             guard step == .accessibility || step == .inputMonitoring else { return }
             while !Task.isCancelled {
-                let current = PermissionService.currentSnapshot(inputMonitoringRequired: controller.permissions.inputMonitoringRequired)
+                let current = PermissionService.currentSnapshot(inputMonitoringRequired: controller.permissions.inputMonitoringRequired,
+                    inputMonitoringReady: controller.permissions.inputMonitoringReady)
                 if current != controller.permissions { controller.refreshPermissions() }
                 reconcile()
                 do { try await Task.sleep(nanoseconds: 400_000_000) } catch { break }
@@ -164,7 +165,7 @@ struct CalibrationWindowView: View {
                 .foregroundStyle(.secondary)
         case .inputMonitoring:
             Text("Input Monitoring helps WheelSee recognize the thumbwheel when Logitech Options+ is running.")
-            Text("If macOS asks you to quit and reopen, WheelSee will resume this setup automatically.")
+            Text("If WheelSee is listed but access still fails, turn its entry off and on, or remove the old entry and add the current app yourself in System Settings. Quit and reopen if macOS asks; setup resumes automatically.")
                 .foregroundStyle(.secondary)
             Button("Continue without this permission") {
                 checkpoint.inputMonitoringSkipped = true
@@ -235,16 +236,12 @@ struct CalibrationWindowView: View {
         case .accessibility:
             Button("Open Accessibility Settings") {
                 guard persist() else { return }
-                _ = PermissionService.requestAccessibilityPermissionPrompt()
-                PermissionService.openAccessibilitySettings()
-                controller.refreshPermissions(); reconcile()
+                controller.repairAccessibility(); reconcile()
             }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
         case .inputMonitoring:
             Button("Open Input Monitoring Settings") {
                 guard persist() else { return }
-                _ = PermissionService.requestInputMonitoringPermissionPrompt()
-                PermissionService.openInputMonitoringSettings()
-                controller.refreshPermissions(); reconcile()
+                controller.repairInputMonitoring(); reconcile()
             }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
         case .nativeZoom:
             Button("Continue") {
