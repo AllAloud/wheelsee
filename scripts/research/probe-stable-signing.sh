@@ -9,7 +9,13 @@ umask 077
 work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/wheelsee-signing-probe.XXXXXXXX")"
 kc="$work/probe.keychain-db"
 pass="$(openssl rand -hex 24)"
+trusted=0
 cleanup() {
+  if [[ "$trusted" == 1 ]]; then
+    for n in correct wrong; do
+      security remove-trusted-cert "$work/$n.crt" >/dev/null 2>&1 || true
+    done
+  fi
   security delete-keychain "$kc" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
@@ -141,6 +147,19 @@ finger="$(fingerprint "$work/correct.crt")"
 wrong="$(fingerprint "$work/wrong.crt")"
 [[ "$finger" != "$wrong" ]]
 echo "PUBLIC_CERT_FINGERPRINT $finger (discarded after test)"
+# Explicit separate narrowly scoped signing-runner trust experiment. The
+# certificate is unique, exists only in the ephemeral keychain, and is trusted
+# exclusively for code signing. No administrator or system trust settings.
+if [[ "${WHEELSEE_PROBE_CODESIGN_TRUST:-}" == 1 ]]; then
+  trusted=1
+  for n in correct wrong; do
+    if ! perl -e 'alarm 15; exec @ARGV' security add-trusted-cert -r trustRoot -p codeSign -k "$kc" "$work/$n.crt"; then
+      echo "PROBE_RESULT signing_policy_trust_unavailable; no owner trust or TCC changes"
+      exit 0
+    fi
+  done
+  security find-identity -p codesigning "$kc"
+fi
 sign_ok=1
 for name in signed1 signed2 wrongcert; do
   cert="$finger"; [[ "$name" == wrongcert ]] && cert="$wrong"
@@ -172,5 +191,17 @@ fi
 if check_req adhoc_impostor "$work/adhoc2.app" "$dr1"; then
     echo "UNSAFE: default requirement accepted ad-hoc impersonator"; exit 1
 fi
+if [[ "$trusted" == 1 ]]; then
+  # Remove signing trust before distribution assessment and verify the
+  # application's cryptographic identity without the publisher's trust setting.
+  for n in correct wrong; do security remove-trusted-cert "$work/$n.crt"; done
+  trusted=0
+  echo "PUBLISHER_CODESIGN_TRUST_REMOVED"
+  if check_req untrusted_recipient_same_cert "$work/signed2.app" "$dr1"; then
+    echo "RECIPIENT_CROSS_REQUIREMENT pass"
+  else
+    echo "RECIPIENT_CROSS_REQUIREMENT fail"
+  fi
+fi
 assess_gatekeeper self_signed "$work/signed2.app"
-echo "PROBE_RESULT completed; physical_TCC_not_tested; no_trust_added"
+echo "PROBE_RESULT completed; physical_TCC_not_tested; no_retained_trust"
