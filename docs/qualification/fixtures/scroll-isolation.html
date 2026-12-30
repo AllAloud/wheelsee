@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WheelSee local scroll isolation test</title>
+<style>body{font:18px system-ui;margin:1rem;color:#151b20;background:#f5f7fa} main{display:flex;gap:1rem} section{flex:1;min-width:0}.pane{height:55vh;overflow:scroll;border:3px solid #164b72;background:white}.grid{width:1600px;height:1400px;background:repeating-linear-gradient(0deg,transparent 0 49px,#b6c9da 49px 50px),repeating-linear-gradient(90deg,#fff 0 49px,#b6c9da 49px 50px);padding:20px} output{display:block;font-size:1.1rem;font-variant-numeric:tabular-nums}button{font:inherit;padding:.5rem} @media(max-width:600px){main{display:block}.pane{height:30vh}}</style>
+<h1>Scroll isolation test</h1><p>Owned offline fixture. Logical horizontal and vertical offsets are independent of screen magnification. Start each trial with Reset. Move pointer between panes as described in the runbook; do not enable any browser-specific zoom.</p>
+<button id="reset">Reset offsets and event counts</button><main>
+<section><h2>Left pane</h2><output id="lo">x: 0 y: 0</output><div class="pane" id="left" tabindex="0" aria-label="Left scroll pane"><div class="grid">Left scrollable grid</div></div></section>
+<section><h2>Right pane</h2><output id="ro">x: 0 y: 0</output><div class="pane" id="right" tabindex="0" aria-label="Right scroll pane"><div class="grid">Right scrollable grid</div></div></section>
+</main><script>
+const panes = [[document.querySelector('#left'), document.querySelector('#lo')],[document.querySelector('#right'), document.querySelector('#ro')]];
+let counts = [0,0]; function draw(i){const [pane,out]=panes[i];out.textContent=`x: ${pane.scrollLeft.toFixed(1)} y: ${pane.scrollTop.toFixed(1)} | scroll callbacks: ${counts[i]}`;}
+panes.forEach(([pane],i)=>pane.addEventListener('scroll',()=>{counts[i]++;draw(i);},{passive:true}));
+document.querySelector('#reset').addEventListener('click',()=>{panes.forEach(([pane],i)=>{pane.scrollLeft=0;pane.scrollTop=0;counts[i]=0;draw(i);});});
+</script></html>

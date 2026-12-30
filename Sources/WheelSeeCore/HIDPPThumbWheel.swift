@@ -249,6 +249,9 @@ public struct HIDPPThumbWheelGestureTracker: Sendable, Equatable {
         public let registryEntryID: UInt64
         public let deviceIndex: UInt8
         public let featureIndex: UInt8
+        public var lastReportTimestampNs: UInt64
+        public var gestureBeganTimestampNs: UInt64?
+        public var admittedScrollBegin: Bool
         public var lastRotationTimestampNs: UInt64
         public var lastNonZeroDelta: Int16
         public var state: HIDPPThumbWheelGestureState
@@ -300,6 +303,18 @@ public struct HIDPPThumbWheelGestureTracker: Sendable, Equatable {
                 && $0.featureIndex == sample.featureIndex
         }) {
             var current = states[idx]
+            // Delayed/duplicate reports cannot reopen or refill an earlier gesture.
+            guard sample.timestampNs > current.lastReportTimestampNs else { return }
+            current.lastReportTimestampNs = sample.timestampNs
+            if sample.state == .began || (sample.state == .changed && !current.state.isActiveGesture) {
+                current.gestureBeganTimestampNs = sample.state == .began ? sample.timestampNs : nil
+                current.admittedScrollBegin = false
+                current.lastRotationTimestampNs = 0
+                current.lastNonZeroDelta = 0
+                current.remainingFramesBudget = 0
+                current.remainingPostEndDrainFrames = 0
+                current.endedTimestampNs = nil
+            }
             current.state = sample.state
             if sample.delta != 0 {
                 current.lastRotationTimestampNs = sample.timestampNs
@@ -330,6 +345,9 @@ public struct HIDPPThumbWheelGestureTracker: Sendable, Equatable {
             registryEntryID: sample.registryEntryID,
             deviceIndex: sample.deviceIndex,
             featureIndex: sample.featureIndex,
+            lastReportTimestampNs: sample.timestampNs,
+            gestureBeganTimestampNs: sample.state == .began ? sample.timestampNs : nil,
+            admittedScrollBegin: false,
             lastRotationTimestampNs: sample.delta != 0 ? sample.timestampNs : 0,
             lastNonZeroDelta: sample.delta,
             state: sample.state,
@@ -350,6 +368,7 @@ public struct HIDPPThumbWheelGestureTracker: Sendable, Equatable {
         eventTimestampNs: UInt64,
         eventDelta: Double,
         isGestureEndPhase: Bool,
+        isGestureBeginPhase: Bool = false,
         hidToEventSign: Int,
         activeReportWindowNs: UInt64,
         postEndDrainWindowNs: UInt64
@@ -383,9 +402,11 @@ public struct HIDPPThumbWheelGestureTracker: Sendable, Equatable {
                 return .budgetExhausted
             }
             current.remainingFramesBudget -= 1
+            if isGestureBeginPhase { current.admittedScrollBegin = true }
             if isGestureEndPhase {
                 current.remainingFramesBudget = 0
                 current.remainingPostEndDrainFrames = 0
+                current.admittedScrollBegin = false
             }
             states[idx] = current
             return .matched
@@ -403,6 +424,31 @@ public struct HIDPPThumbWheelGestureTracker: Sendable, Equatable {
             states[idx] = current
             return .matched
         }
+    }
+
+    /// A new, explicitly begun thumbwheel gesture may follow earlier vertical
+    /// wheel activity. This is not permission to consume momentum or mixed axes.
+    /// Require a fresh nonzero report after the latest vertical observation and
+    /// an actual synthetic begin envelope (or a previously matched begin).
+    public func canFollowEarlierVerticalActivity(
+        registryEntryID: UInt64, deviceIndex: UInt8, featureIndex: UInt8,
+        latestVerticalNs: UInt64, eventTimestampNs: UInt64, scrollPhase: Int64,
+        maxFreshAgeNs: UInt64
+    ) -> Bool {
+        guard let current = states.first(where: {
+            $0.registryEntryID == registryEntryID && $0.deviceIndex == deviceIndex
+                && $0.featureIndex == featureIndex
+        }), current.state.isActiveGesture,
+              let began = current.gestureBeganTimestampNs,
+              began > latestVerticalNs,
+              current.lastRotationTimestampNs >= began,
+              current.lastNonZeroDelta != 0,
+              eventTimestampNs >= current.lastRotationTimestampNs,
+              eventTimestampNs - current.lastRotationTimestampNs <= maxFreshAgeNs,
+              (scrollPhase == 1 || (scrollPhase == 2 && current.admittedScrollBegin)) else {
+            return false
+        }
+        return true
     }
 
     /// Returns whether any OTHER tracked `(registryEntryID, deviceIndex)` had `0x2150` activity

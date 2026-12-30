@@ -191,6 +191,44 @@ final class WheelSeeMacOSTests: XCTestCase {
         tap.stop()
     }
 
+    func testRoutingDiagnosticPreservesMomentumAndVerticalOriginalIdentity() throws {
+        let classified = LockedBox(false)
+        let emitted = LockedBox(false)
+        let tap = ScrollEventTap(
+            classifyHandler: { _ in
+                classified.set(true)
+                return .emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: 4, fixedPtDelta: 4))
+            }, tapDisabledHandler: { _ in false }, emitFailureHandler: { _ in }
+        )
+        tap.forceRunningStateForTesting(generation: 1)
+        tap.emitOverrideForTesting = { _ in emitted.set(true); return .ok }
+        tap.beginRoutingDiagnostics()
+        for (x, y, momentum) in [(0, 8, 1), (0, 7, 2), (0, 0, 3), (4, 0, 2), (4, 7, 0)] {
+            let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                                             wheelCount: 2, wheel1: Int32(y), wheel2: Int32(x), wheel3: 0))
+            event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(momentum))
+            let before = ScrollEventTap.snapshotEvent(event, timestampNs: 1)
+            let result = try XCTUnwrap(tap.handleTapEvent(generation: 1, proxy: nil, type: .scrollWheel, event: event))
+            XCTAssertTrue(result.takeUnretainedValue() === event)
+            XCTAssertEqual(ScrollEventTap.snapshotEvent(event, timestampNs: 1), before)
+        }
+        XCTAssertFalse(classified.get())
+        XCTAssertFalse(emitted.get())
+        let horizontal = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                                             wheelCount: 2, wheel1: 0, wheel2: 4, wheel3: 0))
+        XCTAssertNil(tap.handleTapEvent(generation: 1, proxy: nil, type: .scrollWheel, event: horizontal))
+        XCTAssertTrue(emitted.get())
+        let report = try XCTUnwrap(tap.endRoutingDiagnostics())
+        XCTAssertEqual(report.seen, 6)
+        XCTAssertEqual(report.original, 5)
+        XCTAssertEqual(report.momentumOriginal, 4)
+        XCTAssertEqual(report.verticalOrMixedOriginal, 3)
+        XCTAssertEqual(report.consumed, 1)
+        XCTAssertEqual(report.zoomPosted, 1)
+        XCTAssertNil(tap.endRoutingDiagnostics())
+        tap.stop()
+    }
+
     func testDiscreteAndNegativeNativeZoomEventConstruction() {
         let adapter = NativeZoomAdapter(postLocation: .hid)
         XCTAssertEqual(adapter.postLocation.destination, .hid)

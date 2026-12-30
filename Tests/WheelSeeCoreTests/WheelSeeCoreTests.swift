@@ -99,6 +99,94 @@ final class WheelSeeCoreTests: XCTestCase {
         return engine
     }
 
+    private func makeOptionsPlusEngineForScrollSequence() -> ZoomClassifierEngine {
+        var engine = ZoomClassifierEngine(
+            preferences: WheelSeePreferences(isEnabled: true),
+            permissions: PermissionSnapshot(accessibilityGranted: true, inputMonitoringGranted: true, inputMonitoringRequired: true)
+        )
+        engine.registerDevice(mx4Bluetooth)
+        engine.registerDevice(otherMouse)
+        engine.applyCalibration(SelectedDeviceCalibration(
+            registryEntryID: mx4Bluetooth.registryEntryID,
+            senderRegistryIDs: mx4Bluetooth.senderRegistryIDs,
+            localSelectionKey: mx4Bluetooth.localSelectionKey,
+            vendorID: mx4Bluetooth.vendorID, productID: mx4Bluetooth.productID,
+            locationID: mx4Bluetooth.locationID, displayName: mx4Bluetooth.displayName,
+            transport: mx4Bluetooth.transport, attributionMode: .hidppThumbWheelCorrelation,
+            hidToEventSign: 1, hidppDeviceIndex: 1, hidppFeatureIndex: 14,
+            verifiedDriverPID: 1234, nativeZoomVerified: true, calibratedAtUptimeNs: 1
+        ))
+        return engine
+    }
+
+    private func thumbReport(_ time: UInt64, _ delta: Int16, _ state: HIDPPThumbWheelGestureState) -> HIDPPThumbWheelSample {
+        HIDPPThumbWheelSample(timestampNs: time * 1_000_000,
+                              registryEntryID: mx4Bluetooth.registryEntryID,
+                              deviceIndex: 1, featureIndex: 14, delta: delta, state: state)
+    }
+
+    private func syntheticThumb(_ time: UInt64, phase: Int64 = 2, momentum: Int64 = 0,
+                                vertical: Int64 = 0, pid: Int32 = 1234) -> ScrollEventSnapshot {
+        ScrollEventSnapshot(timestampNs: time * 1_000_000, sourceProcessID: pid,
+                            isContinuous: true, scrollPhase: phase, momentumPhase: momentum,
+                            pointAxis1: vertical, pointAxis2: 4)
+    }
+
+    func testNewThumbGestureAfterVerticalMomentumDoesNotBlockFreshBegin() {
+        var engine = makeOptionsPlusEngineForScrollSequence()
+        engine.recordRawHIDSample(RawHIDWheelSample(timestampNs: 100_000_000,
+                                                   registryEntryID: mx4Bluetooth.registryEntryID,
+                                                   axis: .vertical, rawDelta: 3))
+        // Real vertical momentum and mixed-axis events always pass through.
+        XCTAssertEqual(engine.classify(syntheticThumb(106, momentum: 2, vertical: 8)), .passThrough(.trackpadOrMomentumPhase))
+        engine.recordHIDPPThumbWheelSample(thumbReport(110, 4, .began))
+        // The old 50ms silence veto rejected this distinct new begin, leaking horizontal input.
+        let expected = ClassificationDecision.emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: 4, fixedPtDelta: 4))
+        XCTAssertEqual(engine.classify(syntheticThumb(115, phase: 1)), expected)
+        XCTAssertEqual(engine.classify(syntheticThumb(118)), expected)
+        // A real new vertical sample after the thumbwheel beginning restores the strict veto.
+        engine.recordRawHIDSample(RawHIDWheelSample(timestampNs: 120_000_000,
+                                                   registryEntryID: mx4Bluetooth.registryEntryID,
+                                                   axis: .vertical, rawDelta: 2))
+        XCTAssertEqual(engine.classify(syntheticThumb(125)), .passThrough(.hidCorrelationConcurrentVerticalActivity))
+        XCTAssertEqual(engine.classify(syntheticThumb(126, momentum: 2)), .passThrough(.trackpadOrMomentumPhase))
+        XCTAssertEqual(engine.classify(syntheticThumb(127, vertical: 2)), .passThrough(.verticalOrMixedAxis))
+        XCTAssertEqual(engine.classify(syntheticThumb(128, pid: 4321)), .passThrough(.hidCorrelationSourceProcessMismatch))
+    }
+
+    func testHIDPPDelayedReportsAndZeroBeginsCannotReopenEarlierRotation() {
+        var engine = makeOptionsPlusEngineForScrollSequence()
+        let expected = ClassificationDecision.emitNativeZoom(NormalizedZoomDelta(isContinuous: true, primaryDelta: 4, fixedPtDelta: 4))
+        engine.recordHIDPPThumbWheelSample(thumbReport(100, 4, .began))
+        XCTAssertEqual(engine.classify(syntheticThumb(105, phase: 1)), expected)
+        engine.recordHIDPPThumbWheelSample(thumbReport(110, 0, .ended))
+        XCTAssertEqual(engine.classify(syntheticThumb(112, phase: 4)), expected)
+        // An old report or duplicate end cannot recreate budget.
+        engine.recordHIDPPThumbWheelSample(thumbReport(100, 4, .began))
+        XCTAssertEqual(engine.classify(syntheticThumb(114)), .passThrough(.hidCorrelationGestureBudgetExhausted))
+        // A zero begin is not evidence that a new rotation has occurred.
+        engine.recordHIDPPThumbWheelSample(thumbReport(115, 0, .began))
+        XCTAssertEqual(engine.classify(syntheticThumb(116, phase: 1)), .passThrough(.hidCorrelationNoMatch))
+        engine.recordHIDPPThumbWheelSample(thumbReport(117, 4, .changed))
+        XCTAssertEqual(engine.classify(syntheticThumb(118, phase: 1)), expected)
+        engine.recordHIDPPThumbWheelSample(thumbReport(117, 4, .changed))
+        for time in 119...121 { XCTAssertEqual(engine.classify(syntheticThumb(UInt64(time))), expected) }
+        XCTAssertEqual(engine.classify(syntheticThumb(122)), .passThrough(.hidCorrelationGestureBudgetExhausted))
+    }
+
+    func testFreshBeginCannotOverrideOtherDeviceOrUnprovenChange() {
+        var engine = makeOptionsPlusEngineForScrollSequence()
+        engine.recordRawHIDSample(RawHIDWheelSample(timestampNs: 100_000_000,
+                                                   registryEntryID: mx4Bluetooth.registryEntryID,
+                                                   axis: .vertical, rawDelta: 1))
+        engine.recordHIDPPThumbWheelSample(thumbReport(110, 4, .began))
+        XCTAssertEqual(engine.classify(syntheticThumb(115)), .passThrough(.hidCorrelationConcurrentVerticalActivity))
+        engine.recordRawHIDSample(RawHIDWheelSample(timestampNs: 116_000_000,
+                                                   registryEntryID: otherMouse.registryEntryID,
+                                                   axis: .vertical, rawDelta: 1))
+        XCTAssertEqual(engine.classify(syntheticThumb(117, phase: 1)), .passThrough(.hidCorrelationAmbiguousConcurrentDevice))
+    }
+
     func testBoundedCalibrationRebindsOnlyWithLiveUniqueMouseAndInputMonitoring() {
         var engine = makeActiveEngine(mode: .boundedHIDCorrelation)
         let persisted = engine.preferences

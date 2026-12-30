@@ -13,3 +13,9 @@
 - [ ] 3.1 Swift core/macOS CI/build tests, strict OpenSpec and existing latency/resource guard; compare against exact baseline.
 - [ ] 3.2 Attended supported hardware baseline/retest using the design counting plan, include normal vertical and horizontal scroll with trackpad/other device, post-momentum and disable/re-enable. Preserve and restore configuration.
 - [ ] 3.3 Record immutable revision and actual hardware/OS/driver/transport, measured offsets/counters, sample counts and remaining limits. Update issue with disposition, no close or release claims without verified results and maintainer acceptance.
+
+## 4. 0.2.0 reliability extension
+- [ ] 4.1 Reproduce stale report/zero begin and earlier-vertical-veto regressions with deterministic old-policy witnesses; verify corrected bounded gesture generation and non-momentum begin admission.
+- [ ] 4.2 Verify exact unchanged original object for vertical/mixed/momentum (including end envelopes), copy metadata, and successful/failing route counts in native Swift tests. No synthetic cancellation.
+- [ ] 4.3 Run owned fixture hardware matrix (two panes, boundary momentum, pointer-over-target mismatch, selected horizontal leakage) and report actual native zoom/offsets independently of post counts.
+- [ ] 4.4 Independent review of all three symptom dispositions and same-workload release results; HOLD if unknown, ambiguous or hardware evidence missing. No 0.2.0 release authorization implied.

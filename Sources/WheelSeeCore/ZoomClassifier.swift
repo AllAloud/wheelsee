@@ -1,7 +1,7 @@
 import Foundation
 
 /// Explicit audit/diagnostic reason why an event passed through untouched.
-public enum PassThroughReason: String, Sendable, Equatable {
+public enum PassThroughReason: String, Sendable, Equatable, Hashable, CaseIterable {
     case inactiveState
     case missingCalibration
     case nativeRouteUnverified
@@ -156,6 +156,16 @@ public struct BoundedHIDRingBuffer: Sendable, Equatable {
         at eventTimestampNs: UInt64,
         silenceWindowNs: UInt64
     ) -> Bool {
+        mostRecentConcurrentVerticalActivity(for: targetRegistryID, at: eventTimestampNs,
+                                             silenceWindowNs: silenceWindowNs) != nil
+    }
+
+    public func mostRecentConcurrentVerticalActivity(
+        for targetRegistryID: UInt64,
+        at eventTimestampNs: UInt64,
+        silenceWindowNs: UInt64
+    ) -> UInt64? {
+        var latest: UInt64?
         for i in 0..<capacity {
             guard let entry = storage[i],
                   entry.sample.registryEntryID == targetRegistryID,
@@ -166,10 +176,10 @@ public struct BoundedHIDRingBuffer: Sendable, Equatable {
                 ? (eventTimestampNs - entry.sample.timestampNs)
                 : (entry.sample.timestampNs - eventTimestampNs)
             if delta <= silenceWindowNs {
-                return true
+                latest = max(latest ?? 0, entry.sample.timestampNs)
             }
         }
-        return false
+        return latest
     }
 }
 
@@ -311,6 +321,8 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         normalizer.reset()
         hidBuffer.clear()
         hidppTracker.clear()
+        lastDirectHorizontalEmitNs = 0
+        lastSyntheticHorizontalEmitNs = 0
         recoveryPolicy.reset()
         recomputeOperationalState()
     }
@@ -764,10 +776,18 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
                     counters.passedThrough &+= 1
                     return .passThrough(.hidCorrelationAmbiguousConcurrentDevice)
                 }
-                if hidBuffer.hasConcurrentVerticalActivity(
+                if let latestVertical = hidBuffer.mostRecentConcurrentVerticalActivity(
                     for: cal.registryEntryID,
                     at: snapshot.timestampNs,
                     silenceWindowNs: otherDeviceSilenceWindowNs
+                ), !hidppTracker.canFollowEarlierVerticalActivity(
+                    registryEntryID: cal.registryEntryID,
+                    deviceIndex: devIdx,
+                    featureIndex: featIdx,
+                    latestVerticalNs: latestVertical,
+                    eventTimestampNs: snapshot.timestampNs,
+                    scrollPhase: snapshot.scrollPhase,
+                    maxFreshAgeNs: hidCorrelationWindowNs
                 ) {
                     counters.passedThrough &+= 1
                     return .passThrough(.hidCorrelationConcurrentVerticalActivity)
@@ -779,6 +799,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
                     eventTimestampNs: snapshot.timestampNs,
                     eventDelta: authoritative.value,
                     isGestureEndPhase: snapshot.scrollPhase == 4,
+                    isGestureBeginPhase: snapshot.scrollPhase == 1,
                     hidToEventSign: cal.hidToEventSign,
                     activeReportWindowNs: hidppActiveWindowNs,
                     postEndDrainWindowNs: hidppPostEndDrainWindowNs

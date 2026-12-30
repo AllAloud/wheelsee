@@ -260,6 +260,26 @@ struct MenuBarContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                Button(controller.routingDiagnosticsActive ? "Stop test and show counts" : "Start scroll isolation test") {
+                    if controller.routingDiagnosticsActive {
+                        controller.endRoutingDiagnostics()
+                    } else {
+                        controller.beginRoutingDiagnostics()
+                    }
+                }
+                .disabled(!controller.operationalState.isActive && !controller.routingDiagnosticsActive)
+                .font(.caption2)
+                .accessibilityHint("Collects local aggregate scroll routing counts only. No personal input or device identifiers are saved.")
+                if let report = controller.routingDiagnosticsReport {
+                    Text("Test: \(report.seen) seen, \(report.zoomPosted) zoom posts, \(report.consumed) consumed, \(report.neutralized) zeroed copies, \(report.original) original (\(report.horizontalOriginal) horizontal, \(report.verticalOrMixedOriginal) vertical/mixed, \(report.momentumOriginal) momentum), \(report.copyFailed) copy failures, \(report.emitFailed) emit failures, \(report.cancelledBeforeRoute) cancelled.")
+                        .font(.caption2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(PassThroughReason.allCases.filter { report.reasons[$0, default: 0] > 0 }, id: \.self) { reason in
+                        Text("\(reason.rawValue): \(report.reasons[reason, default: 0])")
+                            .font(.caption2)
+                    }
+                }
+
                 Text(String(
                     format: "Seen: %llu | Zoomed: %llu | Passed: %llu\nCallback p50/p95/p99: %.3f/%.3f/%.3f ms (n=%llu)",
                     controller.counters.totalSeen,

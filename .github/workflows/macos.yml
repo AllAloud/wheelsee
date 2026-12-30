@@ -22,8 +22,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Build, run 12,000+ deterministic tests, and run core release benchmark
         run: ./scripts/build-and-test.sh
+      - name: Reproduce deterministic scroll regressions against the previous core
+        run: ./scripts/witness-scroll-regressions.sh
       - name: Package and verify minimal WheelSee.app bundle
         run: ./scripts/package-app.sh
       - name: Verify zero third-party runtime dependencies and provenance hygiene

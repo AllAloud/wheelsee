@@ -4,6 +4,23 @@ import CWheelSeeSPI
 import Foundation
 import WheelSeeCore
 
+/// Opt-in, in-memory aggregate only. No event sequences, timestamps, identities,
+/// delta values or content are retained. Each active tap generation owns its report.
+public struct ScrollRoutingDiagnostics: Equatable, Sendable {
+    public var seen: UInt64 = 0
+    public var verticalOrMixedOriginal: UInt64 = 0
+    public var momentumOriginal: UInt64 = 0
+    public var original: UInt64 = 0
+    public var horizontalOriginal: UInt64 = 0
+    public var consumed: UInt64 = 0
+    public var neutralized: UInt64 = 0
+    public var zoomPosted: UInt64 = 0
+    public var copyFailed: UInt64 = 0
+    public var emitFailed: UInt64 = 0
+    public var cancelledBeforeRoute: UInt64 = 0
+    public var reasons: [PassThroughReason: UInt64] = Dictionary(uniqueKeysWithValues: PassThroughReason.allCases.map { ($0, 0) })
+}
+
 /// Dedicated-runloop active session scroll-wheel CGEventTap.
 ///
 /// Safety guarantees:
@@ -64,6 +81,7 @@ public final class ScrollEventTap: @unchecked Sendable {
     private var generation: UInt64 = 0
     private var state: LifecycleState = .stopped
     private var histogram = LatencyHistogram(capacity: 4096)
+    private var routingDiagnostics: ScrollRoutingDiagnostics?
     /// Test-only hooks to deterministically exercise start/stop/in-flight cancellation races.
     internal var preCreateDelayForTesting: TimeInterval = 0
     internal var postCreateDelayForTesting: TimeInterval = 0
@@ -341,6 +359,46 @@ public final class ScrollEventTap: @unchecked Sendable {
         }
     }
 
+    public func beginRoutingDiagnostics() {
+        lock.withLock { routingDiagnostics = ScrollRoutingDiagnostics() }
+    }
+
+    public func endRoutingDiagnostics() -> ScrollRoutingDiagnostics? {
+        lock.withLock {
+            defer { routingDiagnostics = nil }
+            return routingDiagnostics
+        }
+    }
+
+    private enum RouteOutcome {
+        case original, consumed, neutralized, copyFailed, emitFailed, cancelled
+    }
+
+    private func recordRoute(_ snapshot: ScrollEventSnapshot, _ outcome: RouteOutcome,
+                             reason: PassThroughReason? = nil, posted: Bool = false) {
+        lock.withLock {
+            guard routingDiagnostics != nil else { return }
+            routingDiagnostics?.seen &+= 1
+            if posted { routingDiagnostics?.zoomPosted &+= 1 }
+            switch outcome {
+            case .consumed: routingDiagnostics?.consumed &+= 1
+            case .neutralized: routingDiagnostics?.neutralized &+= 1
+            default:
+                routingDiagnostics?.original &+= 1
+                if snapshot.hasNonZeroHorizontalAxis { routingDiagnostics?.horizontalOriginal &+= 1 }
+                if snapshot.hasNonZeroVerticalOrTertiaryAxis { routingDiagnostics?.verticalOrMixedOriginal &+= 1 }
+                if snapshot.momentumPhase != 0 { routingDiagnostics?.momentumOriginal &+= 1 }
+                switch outcome {
+                case .copyFailed: routingDiagnostics?.copyFailed &+= 1
+                case .emitFailed: routingDiagnostics?.emitFailed &+= 1
+                case .cancelled: routingDiagnostics?.cancelledBeforeRoute &+= 1
+                default: break
+                }
+            }
+            if let reason { routingDiagnostics?.reasons[reason, default: 0] &+= 1 }
+        }
+    }
+
     internal var currentGenerationForTesting: UInt64 {
         lock.withLock { generation }
     }
@@ -403,6 +461,13 @@ public final class ScrollEventTap: @unchecked Sendable {
         // Belt-and-braces protection at the OS boundary: even if an adapter or
         // injected classifier misbehaves, never transform a mixed/vertical event.
         guard !snapshot.hasNonZeroVerticalOrTertiaryAxis else {
+            recordRoute(snapshot, .original, reason: .verticalOrMixedAxis)
+            return Unmanaged.passUnretained(event)
+        }
+        // Preserve momentum at the OS boundary even if an injected or future
+        // classifier mistakenly admits it. Never synthesize cancellation.
+        guard snapshot.momentumPhase == 0 else {
+            recordRoute(snapshot, .original, reason: .trackpadOrMomentumPhase)
             return Unmanaged.passUnretained(event)
         }
 
@@ -420,6 +485,7 @@ public final class ScrollEventTap: @unchecked Sendable {
         case .absorbSubUnitCarry, .emitNativeZoom:
             if shouldPreservePhase {
                 guard let copy = Self.neutralizedHorizontalPhaseEvent(event, snapshot: snapshot) else {
+                    recordRoute(snapshot, .copyFailed)
                     return Unmanaged.passUnretained(event)
                 }
                 neutralPhaseEvent = copy
@@ -433,12 +499,14 @@ public final class ScrollEventTap: @unchecked Sendable {
         var emitFailureReason: String?
 
         switch decision {
-        case .passThrough:
+        case .passThrough(let reason):
             result = Unmanaged.passUnretained(event)
+            recordRoute(snapshot, .original, reason: reason)
 
         case .absorbSubUnitCarry:
             let stillActive = lock.withLock { state == .running(eventGeneration) }
             result = stillActive ? neutralPhaseEvent.map { Unmanaged.passRetained($0) } : Unmanaged.passUnretained(event)
+            recordRoute(snapshot, stillActive ? (neutralPhaseEvent == nil ? .consumed : .neutralized) : .cancelled)
 
         case .emitNativeZoom(let delta):
             let outcome: NativeZoomEmitResult? = lock.withLock {
@@ -450,13 +518,16 @@ public final class ScrollEventTap: @unchecked Sendable {
             if let outcome {
                 if outcome.succeeded {
                     result = neutralPhaseEvent.map { Unmanaged.passRetained($0) }
+                    recordRoute(snapshot, neutralPhaseEvent == nil ? .consumed : .neutralized, posted: true)
                 } else {
                     emitFailureReason = outcome.reason ?? "Native zoom emit failed"
                     result = Unmanaged.passUnretained(event)
+                    recordRoute(snapshot, .emitFailed)
                 }
             } else {
                 // Cancelled before emit: neither post nor consume.
                 result = Unmanaged.passUnretained(event)
+                recordRoute(snapshot, .cancelled)
             }
         }
 
@@ -490,7 +561,13 @@ public final class ScrollEventTap: @unchecked Sendable {
         guard !verified.hasNonZeroHorizontalAxis,
               !verified.hasNonZeroVerticalOrTertiaryAxis,
               verified.scrollPhase == snapshot.scrollPhase,
-              verified.momentumPhase == snapshot.momentumPhase else { return nil }
+              verified.momentumPhase == snapshot.momentumPhase,
+              verified.senderID == snapshot.senderID,
+              verified.sourceProcessID == Int32(truncatingIfNeeded: event.getIntegerValueField(.eventSourceUnixProcessID)),
+              verified.isContinuous == snapshot.isContinuous,
+              copy.timestamp == event.timestamp,
+              copy.flags == event.flags,
+              copy.location == event.location else { return nil }
         return copy
     }
 

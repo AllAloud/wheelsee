@@ -39,6 +39,8 @@ public final class WheelSeeController: ObservableObject {
     @Published public private(set) var activeCalibration: SelectedDeviceCalibration?
     @Published public private(set) var counters: ClassificationCounters = ClassificationCounters()
     @Published public private(set) var lastHorizontalPassThroughReason: PassThroughReason?
+    @Published public private(set) var routingDiagnosticsActive = false
+    @Published public private(set) var routingDiagnosticsReport: ScrollRoutingDiagnostics?
     @Published public private(set) var latencySummary: LatencyHistogram.Summary = LatencyHistogram().summary()
     @Published public private(set) var calibrationProgress = CalibrationProgress()
     @Published public private(set) var lastLoginItemError: String?
@@ -633,10 +635,25 @@ public final class WheelSeeController: ObservableObject {
 
     // MARK: - Internal event & health coordination
 
+    /// Explicit attended capture, limited to the currently running tap. A replacement
+    /// generation never inherits the request or its report automatically.
+    public func beginRoutingDiagnostics() {
+        guard let tap = scrollTap, tap.isRunning, tap.mode == .active else { return }
+        tap.beginRoutingDiagnostics()
+        routingDiagnosticsReport = nil
+        routingDiagnosticsActive = true
+    }
+
+    public func endRoutingDiagnostics() {
+        routingDiagnosticsReport = scrollTap?.endRoutingDiagnostics()
+        routingDiagnosticsActive = false
+    }
+
     private func ensureScrollTapRunning(mode: ScrollEventTap.Mode) {
         if let existing = scrollTap, existing.isRunning, existing.mode == mode {
             return
         }
+        if routingDiagnosticsActive { endRoutingDiagnostics() }
         scrollTap?.stop()
         scrollTap = nil
         let storage = engineStorage
@@ -1009,6 +1026,9 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func syncPublishedState() {
+        if routingDiagnosticsActive && !(scrollTap?.isRunning ?? false) {
+            routingDiagnosticsActive = false
+        }
         let snap = engineStorage.withLock { bundle in
             (
                 bundle.engine.operationalState,
