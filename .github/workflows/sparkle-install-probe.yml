@@ -1,0 +1,24 @@
+name: Disposable Sparkle install and relaunch probe
+on:
+  push:
+    branches: [research/sparkle-install-relaunch]
+    paths:
+      - scripts/research/probe-sparkle-install.sh
+      - scripts/research/sparkle-install-probe.m
+      - .github/workflows/sparkle-install-probe.yml
+permissions:
+  contents: read
+jobs:
+  dummy-install:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Actual signed archive tamper and disposable app replacement/relaunch
+        run: ./scripts/research/probe-sparkle-install.sh
