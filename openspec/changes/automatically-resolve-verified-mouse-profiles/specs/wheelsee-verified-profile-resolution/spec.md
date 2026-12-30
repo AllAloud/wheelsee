@@ -27,8 +27,7 @@ driver contexts and use only a known matching profile.
 ### Requirement: Accessible driver and verified profile status
 WheelSee SHALL distinguish known process detection from live attributed input,
 show selected mouse, profile and independent feature states, and never imply
-compatibility solely from process presence. Icons MAY come from installed
-apps at runtime; no third-party branding is bundled.
+compatibility solely from process presence. A neutral mouse symbol SHALL be used; no third-party branding is bundled.
 
 #### Scenario: Known or unknown driver
 - **WHEN** Options+, OpenLogi, multiple or no known processes are detected

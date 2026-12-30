@@ -86,5 +86,4 @@ defines org.openlogi.agent / openlogi-agent; public
 [issue 336](https://github.com/AprilNEA/OpenLogi/issues/336) documents its
 nested OpenLogiAgent.app path. This is only a process-presence hint, not an
 admission to port implementation or claim supported hardware. Existing
-driver-source exclusions remain. No OpenLogi/Logitech logos bundled; macOS
-may supply the icon of an actual installed app at runtime only.
+driver-source exclusions remain. No OpenLogi/Logitech logos are used; a neutral mouse symbol is sufficient.

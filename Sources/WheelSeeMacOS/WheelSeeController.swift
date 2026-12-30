@@ -46,8 +46,6 @@ public final class WheelSeeController: ObservableObject {
     @Published public private(set) var verticalCompatibilityAvailable = false
     @Published public private(set) var driverPresence = MouseDriverPresence()
     @Published public private(set) var mouseProfileStatus = MouseProfileStatus()
-    @Published public private(set) var driverIcon: NSImage?
-    private var driverIconPath: String?
     @Published public private(set) var routingDiagnosticsActive = false
     @Published public private(set) var routingDiagnosticsReport: ScrollRoutingDiagnostics?
     @Published public private(set) var latencySummary: LatencyHistogram.Summary = LatencyHistogram().summary()
@@ -666,14 +664,6 @@ public final class WheelSeeController: ObservableObject {
         let before = permissions
         let detected = Self.detectKnownDriverPresence()
         if driverPresence != detected.presence { driverPresence = detected.presence }
-        if driverIconPath != detected.iconBundlePath {
-            driverIconPath = detected.iconBundlePath
-            if let path = detected.iconBundlePath, FileManager.default.fileExists(atPath: path) {
-                driverIcon = NSWorkspace.shared.icon(forFile: path)
-            } else {
-                driverIcon = nil
-            }
-        }
         if preferencesBeforeCalibration == nil,
            preferences.autoRebindCalibration?.attributionMode == .hidppThumbWheelCorrelation
             || preferences.verifiedProfiles.contains(where: { $0.attributionMode == .hidppThumbWheelCorrelation }) {
@@ -1183,7 +1173,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     nonisolated private static func detectKnownDriverPresence()
-        -> (presence: MouseDriverPresence, optionsPlusPIDs: Set<Int32>, iconBundlePath: String?) {
+        -> (presence: MouseDriverPresence, optionsPlusPIDs: Set<Int32>) {
         enumerateKnownDrivers(
             listPIDs: { buffer, bufferBytes in proc_listallpids(buffer, bufferBytes) },
             pathForPID: { pid in
@@ -1204,9 +1194,9 @@ public final class WheelSeeController: ObservableObject {
     nonisolated internal static func enumerateKnownDrivers(
         listPIDs: (_ buffer: UnsafeMutablePointer<pid_t>?, _ bufferBytes: Int32) -> Int32,
         pathForPID: (_ pid: pid_t) -> String?
-    ) -> (presence: MouseDriverPresence, optionsPlusPIDs: Set<Int32>, iconBundlePath: String?) {
+    ) -> (presence: MouseDriverPresence, optionsPlusPIDs: Set<Int32>) {
         let initialCount = listPIDs(nil, 0)
-        guard initialCount > 0 else { return (.init(), [], nil) }
+        guard initialCount > 0 else { return (.init(), []) }
         var capacity = max(64, Int(initialCount) + 64)
         var pids: [pid_t] = []
         var actualCount = 0
@@ -1215,34 +1205,21 @@ public final class WheelSeeController: ObservableObject {
             pids = [pid_t](repeating: 0, count: capacity)
             let byteSize = Int32(clamping: capacity * MemoryLayout<pid_t>.size)
             let count = listPIDs(&pids, byteSize)
-            guard count > 0 else { return (.init(), [], nil) }
+            guard count > 0 else { return (.init(), []) }
             actualCount = min(Int(count), capacity)
             if Int(count) < capacity { complete = true; break }
             capacity *= 2
         }
         // Never present a truncated process list as proof a driver is absent.
-        guard complete else { return (.init(), [], nil) }
+        guard complete else { return (.init(), []) }
         var options: Set<Int32> = []
         var openLogi: Set<Int32> = []
-        var optionsBundle: String?
-        var openLogiBundle: String?
         for pid in pids.prefix(actualCount) {
             guard pid > 0, let path = pathForPID(pid) else { continue }
-            if isVerifiedOptionsPlusAgentPath(path) {
-                options.insert(pid)
-                if let range = path.range(of: "/Contents/MacOS/", options: .backwards) {
-                    optionsBundle = String(path[..<range.lowerBound])
-                }
-            } else if isOpenLogiCandidatePath(path) {
-                openLogi.insert(pid)
-                if let range = path.range(of: "/Contents/Library/LoginItems/OpenLogiAgent.app/") {
-                    openLogiBundle = String(path[..<range.lowerBound])
-                }
-            }
+            if isVerifiedOptionsPlusAgentPath(path) { options.insert(pid) }
+            else if isOpenLogiCandidatePath(path) { openLogi.insert(pid) }
         }
-        let iconPath = options.count == 1 && openLogi.isEmpty ? optionsBundle
-            : (openLogi.count == 1 && options.isEmpty ? openLogiBundle : nil)
-        return (.init(scanComplete: true, optionsPlusCount: options.count, openLogiCount: openLogi.count), options, iconPath)
+        return (.init(scanComplete: true, optionsPlusCount: options.count, openLogiCount: openLogi.count), options)
     }
 
     private func syncPublishedState() {

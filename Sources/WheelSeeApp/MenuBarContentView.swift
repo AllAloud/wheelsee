@@ -154,13 +154,8 @@ struct MenuBarContentView: View {
             }
 
             HStack(alignment: .top, spacing: 8) {
-                if let icon = controller.driverIcon {
-                    Image(nsImage: icon).resizable().scaledToFit().frame(width: 24, height: 24)
-                        .accessibilityHidden(true)
-                } else {
-                    Image(systemName: "computermouse").font(.title3).frame(width: 24, height: 24)
-                        .accessibilityHidden(true)
-                }
+                Image(systemName: "computermouse").font(.title3).frame(width: 24, height: 24)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(controller.driverPresence.displayName).font(.caption).fontWeight(.semibold)
                     Text(controller.mouseProfileStatus.routeDescription)
