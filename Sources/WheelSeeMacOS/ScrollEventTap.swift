@@ -30,6 +30,8 @@ public struct ScrollRoutingDiagnostics: Equatable, Sendable {
     public var driverVerticalLocation = VerticalLocationProbeCounts()
     public var otherVerticalLocation = VerticalLocationProbeCounts()
     public var verticalLocationCorrected: UInt64 = 0
+    public var verticalGeometryUnavailable: UInt64 = 0
+    public var verticalCompatibilityAttributed: UInt64 = 0
     public var selectedHIDHorizontal: UInt64 = 0
     public var selectedHIDVertical: UInt64 = 0
     public var selectedHIDPPReports: UInt64 = 0
@@ -60,7 +62,10 @@ public struct ScrollRoutingDiagnostics: Equatable, Sendable {
 /// - Fails open immediately on tap disable exhaustion, permission loss, or emit error.
 public final class ScrollEventTap: @unchecked Sendable {
     public typealias EventCallback = @Sendable (ScrollEventSnapshot) -> ClassificationDecision
-    public typealias VerticalCompatibilityHandler = @Sendable (ScrollEventSnapshot) -> Bool
+    public enum VerticalCompatibilityDecision: Sendable {
+        case notAttributed, geometryUnavailable, correctedTarget(CGPoint)
+    }
+    public typealias VerticalCompatibilityHandler = @Sendable (ScrollEventSnapshot, CGPoint) -> VerticalCompatibilityDecision
     public typealias DiagnosticObserver = @Sendable (ScrollEventSnapshot) -> Void
     public typealias TapDisabledHandler = @Sendable (UInt64) -> Bool
     public typealias EmitFailureHandler = @Sendable (String) -> Void
@@ -129,7 +134,7 @@ public final class ScrollEventTap: @unchecked Sendable {
         mode: Mode = .active,
         zoomAdapter: NativeZoomAdapter = NativeZoomAdapter(),
         diagnosticDriverPID: Int32? = nil,
-        verticalCompatibilityHandler: @escaping VerticalCompatibilityHandler = { _ in false },
+        verticalCompatibilityHandler: @escaping VerticalCompatibilityHandler = { _, _ in .notAttributed },
         classifyHandler: @escaping EventCallback,
         diagnosticObserver: DiagnosticObserver? = nil,
         tapDisabledHandler: @escaping TapDisabledHandler,
@@ -551,11 +556,23 @@ public final class ScrollEventTap: @unchecked Sendable {
             sampleVerticalLocation(event, snapshot)
             // Separate opt-in route. Never mutate or repost the original, and
             // do not touch momentum, mixed input or uncertain attribution.
-            if Self.isFreshPureVertical(snapshot), verticalCompatibilityHandler(snapshot),
-               let corrected = Self.correctVerticalLocationIfConfirmed(event, snapshot: snapshot),
-               isCurrentRunningGeneration(eventGeneration) {
-                recordRoute(snapshot, .verticalCorrected)
-                return Unmanaged.passRetained(corrected)
+            if Self.isFreshPureVertical(snapshot),
+               VerticalLocationPolicy.isFreshEvent(timestampNs: event.timestamp, nowNs: startNs) {
+                switch verticalCompatibilityHandler(snapshot, event.location) {
+                case .notAttributed: break
+                case .geometryUnavailable:
+                    lock.withLock {
+                        routingDiagnostics?.verticalCompatibilityAttributed &+= 1
+                        routingDiagnostics?.verticalGeometryUnavailable &+= 1
+                    }
+                case .correctedTarget(let target):
+                    lock.withLock { routingDiagnostics?.verticalCompatibilityAttributed &+= 1 }
+                    if let corrected = Self.correctedVerticalLocationEvent(event, snapshot: snapshot, target: target),
+                       isCurrentRunningGeneration(eventGeneration) {
+                        recordRoute(snapshot, .verticalCorrected)
+                        return Unmanaged.passRetained(corrected)
+                    }
+                }
             }
             recordRoute(snapshot, .original, reason: .verticalOrMixedAxis)
             return Unmanaged.passUnretained(event)
@@ -644,26 +661,6 @@ public final class ScrollEventTap: @unchecked Sendable {
             && s.userData != WheelSeeEventConstants.originMarker
             && s.eventTypeField55 != WheelSeeEventConstants.nativeZoomEventType
             && s.eventTypeField55 != WheelSeeEventConstants.gestureEventType
-    }
-
-    /// Actual current pointer reference is NSEvent.mouseLocation. An in-memory
-    /// Quartz event supplies a candidate point in the coordinate system of the
-    /// setter, but it is accepted only if its AppKit-compatible position agrees
-    /// with the documented out-of-stream current location. No event is posted.
-    private static func correctVerticalLocationIfConfirmed(_ event: CGEvent, snapshot: ScrollEventSnapshot) -> CGEvent? {
-        let started = DispatchTime.now().uptimeNanoseconds
-        guard VerticalLocationPolicy.isFreshEvent(timestampNs: event.timestamp, nowNs: started),
-              let pointer = CGEvent(source: nil) else { return nil }
-        let quartz = pointer.location
-        let appKitReference = pointer.unflippedLocation
-        let actual = NSEvent.mouseLocation
-        let elapsed = DispatchTime.now().uptimeNanoseconds &- started
-        guard elapsed <= 2_000_000,
-              VerticalLocationPolicy.shouldCorrect(eventX: Double(event.location.x), eventY: Double(event.location.y),
-                  pointerX: Double(quartz.x), pointerY: Double(quartz.y),
-                  referenceMismatchX: Double(actual.x - appKitReference.x),
-                  referenceMismatchY: Double(actual.y - appKitReference.y)) else { return nil }
-        return correctedVerticalLocationEvent(event, snapshot: snapshot, target: quartz)
     }
 
     /// Separate pure in-memory native copy check. Preserve every captured scroll

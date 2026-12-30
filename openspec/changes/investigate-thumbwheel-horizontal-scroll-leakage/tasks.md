@@ -30,3 +30,11 @@
 - [ ] 6.1 Off-by-default persisted opt-in, independent horizontal on/off and shared emergency stop; strictly selected driver/raw vertical event eligibility, no momentum/other-device/ambiguous or stale identity.
 - [ ] 6.2 Deterministic coordinate discrepancy/reference agreement, finite and fresh bounds, native copy readback with only location changed, no repost and unchanged originals on failure.
 - [ ] 6.3 Owner's natural dogfood of opt-in compatibility with existing Options+ and zoom; report actual pane targeting, preserved physical momentum, no horizontal regression. Do not require repeating previously demonstrated Logitech isolation. HOLD release claim if no actual improvement or uncertain behavior.
+
+
+## 7. Geometry-first compatibility qualification
+
+- [ ] 7.1 Admit immutable MIT RectZones geometry reference and cases; exact native ABI compile and tests on both architectures.
+- [ ] 7.2 Verify geometry validity, stable snapshots, single-display full-screen gating, stale/missing result and already-mapped fail-open; preserve all scroll metadata.
+- [ ] 7.3 Owner-device read-only style/geometry validation and physical target routing, actual admission rate, unzoomed control, natural inertia and horizontal-only/vertical-only modes. No default enabling or release until disposition.
+- [ ] 7.4 Future first-run vertical-only setup: separately admit actual observed driver/selected-device correlation without thumbwheel zoom activation. Current candidate intentionally requires a previously attended Options+ profile; existing calibrated users can use independent vertical-only mode. No claim of first-run vertical-only setup.

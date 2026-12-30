@@ -57,3 +57,24 @@ Record source URL, SHA, file, author/copyright, exact license text, intended cod
   - Adapted ONLY the minimal HID++ 2.0 packet framing (`HIDPPPacket`), read-only `IRoot.getFeature(0x2150)` discovery with rotating `softwareID`, `0x2150` thumbwheel notification decoder (`HIDPPThumbWheelReport`: signed 16-bit rotation + gesture state `inactive/began/changed/ended`), and nonexclusive `usagePage >= 0xFF00 && maxOutputReportSize >= 20` IOHID interface filtering into `Sources/WheelSeeCore/HIDPPThumbWheel.swift` and `Sources/WheelSeeMacOS/HIDPPThumbWheelObserver.swift`.
   - **Explicitly excluded**: MXSwipe's mouse configuration/diversion writes (`0x2150` function 2 diversion, `0x1B04` Sense Panel diversion, `0x19B0` haptic disable, receiver register `0x00` writes), scroll injection engine, and gesture relay. WheelSee remains strictly read-only and coexists with Logi Options+.
 - **Acceptance decision**: **ADMITTED** with MIT copyright and license text recorded in `THIRD_PARTY_NOTICES.md`.
+
+## Admitted RectZones read-only geometry reference (2026-12-30)
+
+MIT, Copyright (c) 2026 Buğra Karaman, pinned
+[58ba1b21](https://github.com/RectZones/RectZones/tree/58ba1b21eb542ac31f7c9b86fbdbb8b6fd33282d),
+[PR 27](https://github.com/RectZones/RectZones/pull/27) / merge
+8f892dd3c60fbc2b6398c6f841ecf672570dd057. The standalone reviewed geometry
+implementation uses dynamic SkyLight getter, not an upstream dependency.
+Its maintainer demonstrated correct zone hit-testing under full-screen Zoom
+at 1.99x and 2.38x on one macOS 15.1 display; pure geometry tests and native
+build/static analysis passed. WheelSee uses only read-only ABI, center/factor
+geometry and edge-test facts, with stricter input and snapshot validation.
+No upstream window placement or logging code, no setters, no permission
+bypass. This does not prove scroll retargeting on another OS. See full MIT
+notice in THIRD_PARTY_NOTICES.md. Undocumented full-screen mode integer
+`closeViewZoomMode=0` is independently reported in
+[viewport research](https://pubroot.com/cs/hci/reading-the-macos-accessibility-zoom-viewport-from-com-apple-universalaccess/);
+read-only explicit numeric zero is required, no default inference. Apple
+[Zoom settings](https://support.apple.com/guide/mac-help/mh40579/mac)
+distinguishes full-screen, split and picture-in-picture; native validation
+of the mode preference and actual geometry on the supported hardware is pending.

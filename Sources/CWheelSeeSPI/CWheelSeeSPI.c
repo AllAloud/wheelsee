@@ -10,6 +10,31 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <math.h>
+
+/* ABI and center semantics referenced from MIT RectZones PR #27, revision
+ * 8f892dd3c60fbc2b6398c6f841ecf672570dd057. See THIRD_PARTY_NOTICES.md.
+ * Read-only bridge; run exclusively off the event tap. */
+typedef int (*ws_zoom_connection_fn)(void);
+typedef int (*ws_zoom_read_fn)(int, CGPoint *, double *, bool *);
+
+bool ws_spi_read_zoom_geometry(CGPoint *center, double *factor) {
+    static ws_zoom_connection_fn connection = NULL;
+    static ws_zoom_read_fn read_geometry = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *library = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+        if (library == NULL) return;
+        connection = (ws_zoom_connection_fn)dlsym(library, "CGSMainConnectionID");
+        read_geometry = (ws_zoom_read_fn)dlsym(library, "CGSGetZoomParameters");
+    });
+    if (connection == NULL || read_geometry == NULL || center == NULL || factor == NULL) return false;
+    *center = CGPointMake(NAN, NAN);
+    *factor = NAN;
+    bool smoothed = false;
+    return read_geometry(connection(), center, factor, &smoothed) == 0
+        && isfinite(center->x) && isfinite(center->y) && isfinite(*factor);
+}
 
 typedef CFTypeRef _Nullable (*ws_CGEventCopyIOHIDEvent_fn)(CGEventRef _Nonnull event);
 typedef uint64_t (*ws_IOHIDEventGetSenderID_fn)(CFTypeRef _Nonnull hidEvent);

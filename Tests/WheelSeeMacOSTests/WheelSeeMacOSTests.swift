@@ -214,6 +214,24 @@ final class WheelSeeMacOSTests: XCTestCase {
             snapshot: ScrollEventTap.snapshotEvent(e, timestampNs: 42), target: target))
     }
 
+    func testGeometryReadingRequiresExactFreshRawReport() {
+        let sample = RawHIDWheelSample(timestampNs: 100_000_000, registryEntryID: 123,
+                                      axis: .vertical, rawDelta: 6)
+        let physical = CGPoint(x: 200, y: 200)
+        let reading = VerticalZoomGeometrySampler.Reading(sample: sample, sampledAt: 103_000_000,
+            physical: physical, geometry: VerticalZoomGeometry(
+                display: CGRect(x: 0, y: 0, width: 1000, height: 800),
+                center: CGPoint(x: 500, y: 400), factor: 2))
+        XCTAssertEqual(reading.target(sample: sample, event: physical, now: 105_000_000), CGPoint(x: 350, y: 300))
+        XCTAssertNil(reading.target(sample: sample, event: physical, now: 102_000_000), "late result")
+        XCTAssertNil(reading.target(sample: sample, event: physical, now: 125_000_001), "stale raw sample")
+        XCTAssertNil(reading.target(sample: sample, event: CGPoint(x: 350, y: 300), now: 105_000_000), "already logical")
+        let other = RawHIDWheelSample(timestampNs: 100_000_000, registryEntryID: 456, axis: .vertical, rawDelta: 6)
+        XCTAssertNil(reading.target(sample: other, event: physical, now: 105_000_000))
+        let later = RawHIDWheelSample(timestampNs: 101_000_000, registryEntryID: 123, axis: .vertical, rawDelta: 6)
+        XCTAssertNil(reading.target(sample: later, event: physical, now: 105_000_000))
+    }
+
     func testLocationProbeBucketsRejectDelayedOrInvalidSamples() {
         var counts = VerticalLocationProbeCounts()
         counts.observe(dx: 1, dy: -1, sampleAgeNs: 1_000_000)

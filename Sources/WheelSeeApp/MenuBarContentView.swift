@@ -86,16 +86,18 @@ struct MenuBarContentView: View {
                     : "Turns native thumbwheel zoom on or off."
             )
 
-            Toggle("Fix Logitech vertical scroll target (experimental)", isOn: Binding(
-                get: { controller.preferences.verticalCompatibilityEnabled },
-                set: { controller.setVerticalCompatibilityEnabled($0) }
-            ))
-            .accessibilityHint("Optional driver compatibility trial for zoom users. Only corrects confirmed misplaced fresh vertical events. Preserves natural momentum. Off by default.")
-            if controller.preferences.verticalCompatibilityEnabled {
-                Text(controller.verticalCompatibilityActive
-                    ? "Compatibility trial active. Turn off immediately if vertical scrolling worsens."
-                    : "Requires a uniquely calibrated Options+ mouse and both permissions. Normal scroll is unchanged.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if controller.verticalCompatibilityAvailable || controller.preferences.verticalCompatibilityEnabled {
+                Toggle("Logitech scroll compatibility (experimental)", isOn: Binding(
+                    get: { controller.preferences.verticalCompatibilityEnabled },
+                    set: { controller.setVerticalCompatibilityEnabled($0) }
+                ))
+                .accessibilityHint("Optional full-screen Zoom compatibility trial. One display only; requires a calibrated Options+ mouse. Uses undocumented read-only geometry; preserves momentum. Off by default.")
+                if controller.preferences.verticalCompatibilityEnabled {
+                    Text(controller.verticalCompatibilityActive
+                        ? "Trial armed for Full Screen Zoom on one display. Turn off immediately if vertical scrolling worsens."
+                        : "Requires a uniquely calibrated Options+ mouse and both permissions. Normal scroll is unchanged.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }
             if controller.preferences.isEnabled || controller.preferences.verticalCompatibilityEnabled {
                 Button(role: .destructive) {
@@ -278,7 +280,7 @@ struct MenuBarContentView: View {
                     Text("Observed input: \(report.selectedHIDHorizontal) selected HID horizontal, \(report.selectedHIDVertical) vertical, \(report.selectedHIDPPReports) selected HID++ reports (\(report.selectedHIDPPRotations) rotations).")
                         .font(.caption2)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("Test: \(report.seen) seen, \(report.zoomPosted) zoom posts, \(report.consumed) consumed, \(report.neutralized) zeroed copies, \(report.verticalLocationCorrected) vertical location corrections, \(report.original) original (\(report.horizontalOriginal) horizontal, \(report.verticalOrMixedOriginal) vertical/mixed, \(report.momentumOriginal) momentum), \(report.copyFailed) copy failures, \(report.emitFailed) emit failures, \(report.cancelledBeforeRoute) cancelled.")
+                    Text("Test: \(report.seen) seen, \(report.zoomPosted) zoom posts, \(report.consumed) consumed, \(report.neutralized) zeroed copies, \(report.verticalLocationCorrected) vertical location corrections (\(report.verticalCompatibilityAttributed) attributed, \(report.verticalGeometryUnavailable) no valid geometry/target), \(report.original) original (\(report.horizontalOriginal) horizontal, \(report.verticalOrMixedOriginal) vertical/mixed, \(report.momentumOriginal) momentum), \(report.copyFailed) copy failures, \(report.emitFailed) emit failures, \(report.cancelledBeforeRoute) cancelled.")
                         .font(.caption2)
                         .fixedSize(horizontal: false, vertical: true)
                     Text("Vertical pointer deviation (near ≤16 points / 17–64 / >64 / stale): verified driver \(report.driverVerticalLocation.near)/\(report.driverVerticalLocation.intermediate)/\(report.driverVerticalLocation.far)/\(report.driverVerticalLocation.staleOrInvalid); other sources \(report.otherVerticalLocation.near)/\(report.otherVerticalLocation.intermediate)/\(report.otherVerticalLocation.far)/\(report.otherVerticalLocation.staleOrInvalid).")

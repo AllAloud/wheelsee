@@ -41,6 +41,7 @@ public final class WheelSeeController: ObservableObject {
     @Published public private(set) var counters: ClassificationCounters = ClassificationCounters()
     @Published public private(set) var lastHorizontalPassThroughReason: PassThroughReason?
     @Published public private(set) var verticalCompatibilityActive = false
+    @Published public private(set) var verticalCompatibilityAvailable = false
     @Published public private(set) var routingDiagnosticsActive = false
     @Published public private(set) var routingDiagnosticsReport: ScrollRoutingDiagnostics?
     @Published public private(set) var latencySummary: LatencyHistogram.Summary = LatencyHistogram().summary()
@@ -85,6 +86,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private let engineStorage: LockedBox<EngineStateBundle>
+    private let verticalGeometry = VerticalZoomGeometrySampler()
     private let preferencesStore: PreferencesStore
     private var zoomAdapter: NativeZoomAdapter
     private let lifecycleMonitor = SystemLifecycleMonitor()
@@ -146,6 +148,7 @@ public final class WheelSeeController: ObservableObject {
 
         if hidMonitor == nil {
             let storage = engineStorage
+            let geometry = verticalGeometry
             let monitor = HIDDeviceMonitor(
                 onDevicesChanged: { [weak self] devices in
                     Task { @MainActor [weak self] in
@@ -153,7 +156,7 @@ public final class WheelSeeController: ObservableObject {
                     }
                 },
                 onRawSample: { sample in
-                    storage.withLock { bundle in
+                    let shouldSample = storage.withLock { bundle -> Bool in
                         bundle.engine.recordRawHIDSample(sample)
                         if bundle.routingInputEvidence != nil,
                            bundle.engine.calibration?.registryEntryID == sample.registryEntryID,
@@ -164,7 +167,9 @@ public final class WheelSeeController: ObservableObject {
                                 bundle.routingInputEvidence?.selectedHIDVertical &+= 1
                             }
                         }
+                        return bundle.engine.shouldSampleVerticalGeometry(sample)
                     }
+                    if shouldSample { geometry.request(sample) }
                 },
                 onHIDPPSample: { [weak self] sample in
                     let shouldRecover = storage.withLock { bundle -> Bool in
@@ -255,6 +260,7 @@ public final class WheelSeeController: ObservableObject {
     /// Immediate fail-open disable path: tears down event tap, resets transient state,
     /// and restores normal horizontal scrolling without changing OS or driver preferences.
     public func disableImmediately() {
+        verticalGeometry.invalidate()
         if let previous = preferencesBeforeCalibration {
             engineStorage.withLock { $0.engine.restoreCalibrationPreferences(previous) }
         }
@@ -328,6 +334,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     public func setVerticalCompatibilityEnabled(_ enabled: Bool) {
+        verticalGeometry.invalidate()
         var updated = preferences
         updated.verticalCompatibilityEnabled = enabled
         engineStorage.withLock { bundle in
@@ -712,7 +719,7 @@ public final class WheelSeeController: ObservableObject {
             syncPublishedState()
             return
         }
-        let compatibilityPID = preferences.verticalCompatibilityEnabled && perms.isReadyForActiveTap
+        let compatibilityPID = preferences.autoRebindCalibration?.attributionMode == .hidppThumbWheelCorrelation && perms.isReadyForActiveTap
             ? Self.resolveUniqueVerifiedOptionsPlusAgentPID() : nil
         engineStorage.withLock { $0.engine.updateVerticalDriverPID(compatibilityPID, currentOSVersion: NativeZoomAdapter.currentOSVersionString) }
         if !before.isReadyForActiveTap && perms.isReadyForActiveTap {
@@ -781,12 +788,17 @@ public final class WheelSeeController: ObservableObject {
         scrollTap?.stop()
         scrollTap = nil
         let storage = engineStorage
+        let geometry = verticalGeometry
         let tap = ScrollEventTap(
             mode: mode,
             zoomAdapter: zoomAdapter,
             diagnosticDriverPID: activeCalibration?.verifiedDriverPID ?? Self.resolveUniqueVerifiedOptionsPlusAgentPID(),
-            verticalCompatibilityHandler: { snapshot in
-                storage.withLock { $0.engine.claimVerticalCompatibility(snapshot) }
+            verticalCompatibilityHandler: { snapshot, point in
+                guard let sample = storage.withLock({ $0.engine.claimVerticalCompatibilitySample(snapshot) })
+                else { return .notAttributed }
+                guard let target = geometry.target(sample: sample, event: point, now: snapshot.timestampNs)
+                else { return .geometryUnavailable }
+                return .correctedTarget(target)
             },
             classifyHandler: { [weak self] snapshot in
                 let (decision, shouldCheck): (ClassificationDecision, Bool) = storage.withLock { bundle in
@@ -882,6 +894,7 @@ public final class WheelSeeController: ObservableObject {
     }
 
     private func handleDevicesChanged(_ devices: [DeviceFingerprint]) {
+        verticalGeometry.invalidate()
         let newIDs = Set(devices.map(\.registryEntryID))
         let currentOS = NativeZoomAdapter.currentOSVersionString
         let verifiedDriverPID = Self.resolveUniqueVerifiedOptionsPlusAgentPID()
@@ -893,7 +906,7 @@ public final class WheelSeeController: ObservableObject {
             for dev in devices {
                 bundle.engine.registerDevice(dev)
             }
-            bundle.engine.updateVerticalDriverPID(bundle.engine.preferences.verticalCompatibilityEnabled ? verifiedDriverPID : nil, currentOSVersion: currentOS)
+            bundle.engine.updateVerticalDriverPID(verifiedDriverPID, currentOSVersion: currentOS)
             return bundle.engine.tryAutoRebind(
                 nowUptimeNs: DispatchTime.now().uptimeNanoseconds,
                 currentOSVersion: currentOS,
@@ -1006,13 +1019,13 @@ public final class WheelSeeController: ObservableObject {
         guard preferencesBeforeCalibration == nil else { return }
         let currentOS = NativeZoomAdapter.currentOSVersionString
         let mode = preferences.autoRebindCalibration?.attributionMode
-        let verifiedDriverPID = (preferences.isEnabled || preferences.verticalCompatibilityEnabled) && mode == .hidppThumbWheelCorrelation
+        let verifiedDriverPID = mode == .hidppThumbWheelCorrelation
             ? Self.resolveUniqueVerifiedOptionsPlusAgentPID() : nil
         let (suspended, rebound): (Bool, Bool) = engineStorage.withLock { bundle in
             guard !bundle.engine.isSuspended else {
                 return (true, false)
             }
-            bundle.engine.updateVerticalDriverPID(bundle.engine.preferences.verticalCompatibilityEnabled ? verifiedDriverPID : nil, currentOSVersion: currentOS)
+            bundle.engine.updateVerticalDriverPID(verifiedDriverPID, currentOSVersion: currentOS)
             let didRebind = bundle.engine.tryAutoRebind(
                 nowUptimeNs: DispatchTime.now().uptimeNanoseconds,
                 currentOSVersion: currentOS,
@@ -1169,7 +1182,8 @@ public final class WheelSeeController: ObservableObject {
                 bundle.engine.calibration,
                 bundle.engine.counters,
                 bundle.lastHorizontalPassThroughReason,
-                bundle.engine.isVerticalCompatibilityReady
+                bundle.engine.isVerticalCompatibilityReady,
+                bundle.engine.isVerticalCompatibilityAvailable
             )
         }
         if operationalState != snap.0 { operationalState = snap.0 }
@@ -1180,5 +1194,6 @@ public final class WheelSeeController: ObservableObject {
         if lastHorizontalPassThroughReason != snap.5 { lastHorizontalPassThroughReason = snap.5 }
         let compatibilityActive = snap.6 && (scrollTap?.isRunning ?? false) && scrollTap?.mode == .active
         if verticalCompatibilityActive != compatibilityActive { verticalCompatibilityActive = compatibilityActive }
+        if verticalCompatibilityAvailable != snap.7 { verticalCompatibilityAvailable = snap.7 }
     }
 }

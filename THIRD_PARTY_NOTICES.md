@@ -51,3 +51,43 @@ SOFTWARE.
 The [source admission ledger](docs/research/source-admission.md) records research candidates and their provenance status; it is not an unconditional reuse authorization. If any permissive upstream source is ever selectively adapted in the future, its immutable revision, file path, governing license and copyright, modifications, dependency closure, and full license/notice text MUST be recorded here prior to merge.
 
 The MIT license applies to original WheelSee work. Referenced upstream projects retain their respective licenses.
+
+## Optional experimental zoom geometry reference
+
+- **RectZones** (https://github.com/RectZones/RectZones), immutable current reference
+  `58ba1b21eb542ac31f7c9b86fbdbb8b6fd33282d`; introducing
+  [PR #27](https://github.com/RectZones/RectZones/pull/27), merge
+  `8f892dd3c60fbc2b6398c6f841ecf672570dd057`.
+- Reviewed `src/main.m`, `src/rzcore.m`, `tests/rzcore_tests.m`, `LICENSE`.
+  Independently written WheelSee read-only native bridge and stricter full-screen
+  mapping in `Sources/CWheelSeeSPI/`, `Sources/WheelSeeCore/VerticalLocationPolicy.swift`,
+  `Sources/WheelSeeMacOS/VerticalZoomGeometrySampler.swift` and geometry tests
+  use the documented upstream ABI, viewport math and two measured edge cases.
+  No window placement, input capture, logging or other RectZones implementation
+  is imported. No runtime package dependency.
+- MIT license text from the pinned upstream follows:
+
+```text
+MIT License
+
+Copyright (c) 2026 Buğra Karaman
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```

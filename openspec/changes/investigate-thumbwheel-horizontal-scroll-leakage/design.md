@@ -41,3 +41,32 @@ During opt-in routing diagnostics only, sample pure, unmodified vertical events 
 The owner has already isolated Logitech as the cause; no need to repeat the quit experiment as an acceptance burden. The opt-in is default false in old/new profiles. It can operate when thumbwheel zoom is off; emergency disable/quit stops both. It reuses an explicitly selected, previously calibrated HID++ receiver identity, a unique currently connected matching Logitech device, both current access grants and live HID observation, and a freshly checked unique Options+ agent PID. No raw vertical evidence (maximum 25 ms, consumed at most once), concurrent other-device report, ambiguous receiver, modifier, horizontal/tertiary axis, positive nonselected sender or actual momentum/gesture change/end => original event unchanged. A pure driver phaseless/begin event qualifies only once. A same receiver may multiplex devices not separately exposed by the OS; this remains a limitation and unknown attribution must fail open.
 
 For a qualifying vertical event, require its actual [CGEvent timestamp](https://developer.apple.com/documentation/coregraphics/cgeventtimestamp) to be positive, comparable to monotonic uptime and no more than 25 ms old, then create an in-memory generic CGEvent and take its Quartz point as a *candidate*, not assumed live: require its `unflippedLocation` to agree within 2 points with Apple-documented out-of-stream `NSEvent.mouseLocation`. Discard if query duration exceeds 2 ms, references invalid/disagree or actual event point differs by ≤16 points. Set location only on an event copy using public CoreGraphics, verify line/point/fixed axes, flags, timestamp, origin, source, sender, type, scope and phase by full readback; fail open on any mismatch. No event posting, pointer movement, phase cancellation, application coordinate mapping or extra input capture. Keep gesture continuation unchanged. The system may attach scroll to a view at beginning or before this tap; modifying a session-tap event location cannot promise to dislodge such a target. No stable public magnification-factor/focus target API has been established, so the feature gates on a measured coordinate discrepancy rather than claiming it detects when Zoom is active. The experimental label and opt-in make this limitation explicit. User can instantly revert it independently without losing horizontal wheel zoom. No automatic enabling or publication.
+
+### Geometry-first refinement (owner-approved)
+
+Public pointer references may agree in the physical display coordinate space
+while the visible content is elsewhere. RectZones PR27 is evidence for the
+viewport equation, not scroll routing. For the default-off independent trial,
+use UAZoomEnabled plus explicit full-screen style (read-only numeric
+closeViewZoomMode=0, pending local validation), one active non-mirrored main
+display, two stable geometry and pointer samples from an optional read-only
+dynamic getter on a serial background queue. No timer and no WindowServer
+query on the tap. Match the exact consumed raw sample, only accept a result
+completed within 8 ms and an event/sample ≤25 ms old. Require pointer
+corroboration, physical event coordinate within 2 points, valid finite
+viewport and >16 point displacement to one logical target. The previous
+public-discrepancy-only correction is replaced, not combined. If the raw
+report and event arrive before a completed reading, pass through without
+waiting; measure admission rates in physical testing. No setter, display
+preference write, synthetic input, phase rewrite or double mapping. Unknown
+style, split, PiP, multiple displays, unstable or unavailable geometry pass
+unchanged. Actual event delivery remains a physical HOLD.
+
+Settings relevance: show the optional trial only for a previously attended
+Options+ HID++ profile with a unique connected relevant mouse, live monitoring
+and verified agent, or if the owner previously opted in (retain disable and
+permission recovery even while unavailable). Actual correction always
+requires live per-event driver and raw-device evidence. No general user must
+install Logitech software; general horizontal devices remain unchanged.
+First-run independent vertical-only observation/calibration without an existing
+Options+ profile is an open onboarding improvement, not claimed in this preview.

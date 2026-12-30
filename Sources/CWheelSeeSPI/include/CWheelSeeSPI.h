@@ -40,6 +40,9 @@ typedef enum {
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 
+/// Read-only optional zoom geometry, no setter; false on unavailable/failure.
+bool ws_spi_read_zoom_geometry(CGPoint * _Nonnull center, double * _Nonnull factor);
+
 /// Returns the raw CoreGraphics event type stored in private field 55,
 /// or -1 if `event` is NULL.
 int64_t ws_cgevent_get_raw_event_type(CGEventRef _Nullable event);

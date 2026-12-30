@@ -194,6 +194,10 @@ final class WheelSeeCoreTests: XCTestCase {
         engine.updateVerticalDriverPID(1234)
         engine.recordRawHIDSample(RawHIDWheelSample(timestampNs: 100_000_000,
             registryEntryID: mx4Bluetooth.registryEntryID, axis: .vertical, rawDelta: 2))
+        XCTAssertTrue(engine.isVerticalCompatibilityAvailable, "attended profile plus live device/driver")
+        XCTAssertFalse(engine.isVerticalCompatibilityReady)
+        XCTAssertFalse(engine.shouldSampleVerticalGeometry(RawHIDWheelSample(timestampNs: 100_000_000,
+            registryEntryID: mx4Bluetooth.registryEntryID, axis: .vertical, rawDelta: 2)))
         XCTAssertFalse(engine.claimVerticalCompatibility(fresh), "off by default")
         var prefs = engine.preferences
         prefs.isEnabled = false
@@ -212,7 +216,10 @@ final class WheelSeeCoreTests: XCTestCase {
             ScrollEventSnapshot(timestampNs: 104_000_000, sourceProcessID: 1234, pointAxis1: 6, pointAxis2: 2),
             ScrollEventSnapshot(timestampNs: 104_000_000, sourceProcessID: 1234, modifiers: .control, pointAxis1: 6)
         ] { XCTAssertFalse(engine.claimVerticalCompatibility(s)) }
-        XCTAssertTrue(engine.claimVerticalCompatibility(fresh))
+        let matched = RawHIDWheelSample(timestampNs: 100_000_000,
+            registryEntryID: mx4Bluetooth.registryEntryID, axis: .vertical, rawDelta: 2)
+        XCTAssertTrue(engine.shouldSampleVerticalGeometry(matched))
+        XCTAssertEqual(engine.claimVerticalCompatibilitySample(fresh), matched)
         XCTAssertFalse(engine.claimVerticalCompatibility(fresh), "one observation, one frame")
         engine.recordRawHIDSample(RawHIDWheelSample(timestampNs: 200_000_000,
             registryEntryID: mx4Bluetooth.registryEntryID, axis: .vertical, rawDelta: 2))
@@ -226,6 +233,9 @@ final class WheelSeeCoreTests: XCTestCase {
         engine.invalidate(reason: .tapDisabledRepeatedly)
         XCTAssertFalse(engine.preferences.verticalCompatibilityEnabled)
         XCTAssertFalse(engine.isVerticalCompatibilityReady)
+        var direct = makeActiveEngine()
+        direct.updateVerticalDriverPID(1234)
+        XCTAssertFalse(direct.isVerticalCompatibilityAvailable, "process alone is not applicable")
     }
 
     func testVerticalLocationPolicyRequiresVerifiedMeaningfulDeviation() {
@@ -233,14 +243,45 @@ final class WheelSeeCoreTests: XCTestCase {
         XCTAssertFalse(VerticalLocationPolicy.isFreshEvent(timestampNs: 1, nowNs: 25_000_002))
         XCTAssertFalse(VerticalLocationPolicy.isFreshEvent(timestampNs: 0, nowNs: 1))
         XCTAssertFalse(VerticalLocationPolicy.isFreshEvent(timestampNs: 2, nowNs: 1))
-        XCTAssertTrue(VerticalLocationPolicy.shouldCorrect(eventX: 100, eventY: 50, pointerX: 240, pointerY: 50,
-            referenceMismatchX: 1, referenceMismatchY: -1))
-        XCTAssertFalse(VerticalLocationPolicy.shouldCorrect(eventX: 100, eventY: 50, pointerX: 105, pointerY: 51,
-            referenceMismatchX: 0, referenceMismatchY: 0))
-        XCTAssertFalse(VerticalLocationPolicy.shouldCorrect(eventX: 100, eventY: 50, pointerX: 240, pointerY: 50,
-            referenceMismatchX: 20, referenceMismatchY: 0))
-        XCTAssertFalse(VerticalLocationPolicy.shouldCorrect(eventX: .nan, eventY: 50, pointerX: 240, pointerY: 50,
-            referenceMismatchX: 0, referenceMismatchY: 0))
+        let geometry = VerticalZoomGeometry(display: CGRect(x: 0, y: 0, width: 1000, height: 800),
+            center: CGPoint(x: 500, y: 400), factor: 2)
+        let physical = CGPoint(x: 200, y: 200)
+        XCTAssertEqual(VerticalLocationPolicy.geometryTarget(event: physical, physical: physical, geometry: geometry),
+                       CGPoint(x: 350, y: 300))
+        XCTAssertNil(VerticalLocationPolicy.geometryTarget(event: CGPoint(x: 350, y: 300),
+            physical: physical, geometry: geometry), "already mapped event must never map twice")
+        XCTAssertNil(VerticalLocationPolicy.geometryTarget(event: CGPoint(x: 500, y: 400),
+            physical: CGPoint(x: 500, y: 400), geometry: geometry))
+        XCTAssertNil(VerticalLocationPolicy.geometryTarget(event: CGPoint(x: Double.nan, y: 50),
+            physical: physical, geometry: geometry))
+    }
+
+    func testFullScreenZoomGeometryValidationAndEdges() {
+        let display = CGRect(x: 0, y: 0, width: 3024, height: 1964)
+        func geometry(_ x: Double, _ y: Double, _ factor: Double, _ frame: CGRect = .init(x: 0, y: 0, width: 3024, height: 1964)) -> VerticalZoomGeometry {
+            VerticalZoomGeometry(display: frame, center: CGPoint(x: x, y: y), factor: factor)
+        }
+        let central = geometry(1512, 982, 2)
+        XCTAssertEqual(central.map(physical: .zero), CGPoint(x: 756, y: 491))
+        XCTAssertEqual(central.map(physical: CGPoint(x: 3024, y: 1964)), CGPoint(x: 2268, y: 1473))
+        XCTAssertEqual(central.map(physical: CGPoint(x: 1512, y: 982)), CGPoint(x: 1512, y: 982))
+        // Measured edge geometry from MIT RectZones PR27; rounding tolerance.
+        XCTAssertEqual(geometry(1512, 340, 2.88).map(physical: CGPoint(x: 1512, y: 0)), CGPoint(x: 1512, y: 0))
+        XCTAssertEqual(geometry(2280, 1104, 2.032).map(physical: CGPoint(x: 3024, y: 1104))?.x, 3024)
+        let offsetDisplay = CGRect(x: 3024, y: 0, width: 1920, height: 1080)
+        XCTAssertEqual(geometry(3984, 540, 2, offsetDisplay).map(physical: CGPoint(x: 3024, y: 0)),
+                       CGPoint(x: 3504, y: 270))
+        for invalid in [geometry(1512, 982, 1), geometry(1512, 982, 0), geometry(1512, 982, .infinity),
+                        geometry(1512, 982, 100), geometry(.nan, 982, 2), geometry(50, 50, 2),
+                        geometry(1512, 982, 2, .zero)] {
+            XCTAssertNil(invalid.map(physical: CGPoint(x: 1512, y: 982)))
+        }
+        XCTAssertNil(central.map(physical: CGPoint(x: -10, y: 0)))
+        XCTAssertNil(central.map(physical: CGPoint(x: Double.infinity, y: 0)))
+        XCTAssertTrue(central.isConsistent(with: geometry(1512.5, 982.5, 2.0001)))
+        XCTAssertFalse(central.isConsistent(with: geometry(1514, 982, 2)))
+        XCTAssertFalse(central.isConsistent(with: geometry(1512, 982, 2.1)))
+        XCTAssertFalse(central.isConsistent(with: geometry(1512, 982, 2, display.offsetBy(dx: 1, dy: 0))))
     }
 
     func testUpgradePermissionMismatchAndReadyStateAreIndependent() {

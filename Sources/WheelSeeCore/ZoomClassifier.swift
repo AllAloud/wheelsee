@@ -611,8 +611,8 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         verticalDriverPID = verified
     }
 
-    private var verticalRegistryID: UInt64? {
-        guard preferences.verticalCompatibilityEnabled, !isSuspended,
+    private var verticalCandidateRegistryID: UInt64? {
+        guard !isSuspended,
               permissions.accessibilityGranted, permissions.inputMonitoringGranted,
               permissions.inputMonitoringReady,
               let pid = verticalDriverPID, pid > 0,
@@ -629,12 +629,28 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
         return match
     }
 
+    private var verticalRegistryID: UInt64? {
+        preferences.verticalCompatibilityEnabled ? verticalCandidateRegistryID : nil
+    }
+
+    /// Only a previously attended Options+ HID++ calibration with a current
+    /// unique device, permissions and verified driver can expose this trial.
+    public var isVerticalCompatibilityAvailable: Bool { verticalCandidateRegistryID != nil }
     public var isVerticalCompatibilityReady: Bool { verticalRegistryID != nil }
+
+    public func shouldSampleVerticalGeometry(_ sample: RawHIDWheelSample) -> Bool {
+        sample.axis == .vertical && sample.rawDelta != 0
+            && verticalRegistryID == sample.registryEntryID
+    }
 
     /// One raw same-device vertical observation authorizes at most one fresh
     /// synthetic driver vertical frame. Unknown/mixed/gesture-tail/momentum
     /// routes are never retargeted. The native adapter still must prove location.
     public mutating func claimVerticalCompatibility(_ snapshot: ScrollEventSnapshot) -> Bool {
+        claimVerticalCompatibilitySample(snapshot) != nil
+    }
+
+    public mutating func claimVerticalCompatibilitySample(_ snapshot: ScrollEventSnapshot) -> RawHIDWheelSample? {
         guard let pid = verticalDriverPID, snapshot.sourceProcessID == pid,
               let target = verticalRegistryID, let slot = preferences.autoRebindCalibration?.hidppDeviceIndex,
               snapshot.senderID == 0 || connectedDevices[target]?.senderRegistryIDs.contains(snapshot.senderID) == true,
@@ -649,9 +665,9 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
                   silenceWindowNs: otherDeviceSilenceWindowNs),
               !hidppTracker.hasConcurrentOtherDeviceActivity(excludingRegistryID: target,
                   excludingDeviceIndex: slot, at: snapshot.timestampNs,
-                  silenceWindowNs: otherDeviceSilenceWindowNs) else { return false }
+                  silenceWindowNs: otherDeviceSilenceWindowNs) else { return nil }
         return hidBuffer.consumeMatchingSample(targetRegistryID: target, axis: .vertical,
-            at: snapshot.timestampNs, maxAgeNs: hidCorrelationWindowNs) != nil
+            at: snapshot.timestampNs, maxAgeNs: hidCorrelationWindowNs)
     }
 
     public mutating func recomputeOperationalState() {
