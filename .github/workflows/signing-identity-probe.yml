@@ -1,0 +1,30 @@
+name: Disposable macOS signing identity probe
+
+on:
+  push:
+    branches:
+      - research/stable-self-signed-identity
+    paths:
+      - scripts/research/probe-stable-signing.sh
+      - .github/workflows/signing-identity-probe.yml
+
+permissions:
+  contents: read
+
+jobs:
+  identity:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compare code signing identities without trust or TCC changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/research/probe-stable-signing.sh 2>&1 | tee "$RUNNER_TEMP/signing-probe.txt"
