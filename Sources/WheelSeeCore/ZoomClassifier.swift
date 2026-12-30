@@ -306,6 +306,15 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
     }
 
     public mutating func registerDevice(_ device: DeviceFingerprint) {
+        if let previous = connectedDevices[device.registryEntryID], previous != device {
+            hidBuffer.clear()
+            hidppTracker.clear()
+            verticalDriverPID = nil
+        } else if connectedDevices[device.registryEntryID] == nil {
+            hidBuffer.clear()
+            hidppTracker.clear()
+            verticalDriverPID = nil
+        }
         connectedDevices[device.registryEntryID] = device
         if let cal = calibration, cal.registryEntryID == device.registryEntryID,
            (cal.senderRegistryIDs != device.senderRegistryIDs || device.isBuiltInOrTrackpad) {
@@ -316,7 +325,11 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
     }
 
     public mutating func unregisterDevice(registryEntryID: UInt64) {
-        connectedDevices.removeValue(forKey: registryEntryID)
+        if connectedDevices.removeValue(forKey: registryEntryID) != nil {
+            hidBuffer.clear()
+            hidppTracker.clear()
+            verticalDriverPID = nil
+        }
         if calibration?.registryEntryID == registryEntryID {
             invalidate(reason: .deviceDisconnected)
         } else {
@@ -453,6 +466,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             preferences.verticalCompatibilityEnabled = false
             operationalState = .disabled
         case .userChangedDevice:
+            preferences.verticalCompatibilityEnabled = false
             calibration = nil
             preferences.autoRebindCalibration = nil
             recomputeOperationalState()
@@ -486,6 +500,7 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
             recomputeOperationalState()
         case .tapDisabledRepeatedly:
             preferences.isEnabled = false
+            preferences.verticalCompatibilityEnabled = false
             operationalState = .error("Event tap disabled repeatedly by macOS; paused safely")
         case .nativeRouteChanged:
             preferences.isEnabled = false
@@ -586,9 +601,14 @@ public struct ZoomClassifierEngine: Sendable, Equatable {
 
     /// Independent, opt-in compatibility route. Only a previously calibrated
     /// HID++ selected receiver and freshly verified unique Options+ agent qualify.
-    public mutating func updateVerticalDriverPID(_ pid: Int32?) {
-        if verticalDriverPID != pid { hidBuffer.clear() }
-        verticalDriverPID = pid
+    public mutating func updateVerticalDriverPID(_ pid: Int32?, currentOSVersion: String? = nil) {
+        let verified: Int32?
+        if let currentOSVersion, let savedOS = preferences.autoRebindCalibration?.osVersionString,
+           currentOSVersion != savedOS {
+            verified = nil
+        } else { verified = pid }
+        if verticalDriverPID != verified { hidBuffer.clear() }
+        verticalDriverPID = verified
     }
 
     private var verticalRegistryID: UInt64? {

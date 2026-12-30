@@ -221,6 +221,11 @@ final class WheelSeeCoreTests: XCTestCase {
         XCTAssertFalse(engine.claimVerticalCompatibility(ScrollEventSnapshot(timestampNs: 205_000_000, sourceProcessID: 1234, pointAxis1: 6)))
         engine.invalidate(reason: .permissionRevoked)
         XCTAssertFalse(engine.isVerticalCompatibilityReady)
+        engine.updateVerticalDriverPID(1234)
+        XCTAssertTrue(engine.isVerticalCompatibilityReady)
+        engine.invalidate(reason: .tapDisabledRepeatedly)
+        XCTAssertFalse(engine.preferences.verticalCompatibilityEnabled)
+        XCTAssertFalse(engine.isVerticalCompatibilityReady)
     }
 
     func testVerticalLocationPolicyRequiresVerifiedMeaningfulDeviation() {

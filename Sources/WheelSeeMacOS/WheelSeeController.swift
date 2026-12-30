@@ -714,7 +714,7 @@ public final class WheelSeeController: ObservableObject {
         }
         let compatibilityPID = preferences.verticalCompatibilityEnabled && perms.isReadyForActiveTap
             ? Self.resolveUniqueVerifiedOptionsPlusAgentPID() : nil
-        engineStorage.withLock { $0.engine.updateVerticalDriverPID(compatibilityPID) }
+        engineStorage.withLock { $0.engine.updateVerticalDriverPID(compatibilityPID, currentOSVersion: NativeZoomAdapter.currentOSVersionString) }
         if !before.isReadyForActiveTap && perms.isReadyForActiveTap {
             hidMonitor?.rediscoverHIDPPFeatures()
             refreshLiveDeviceSnapshotAndRecover()
@@ -893,7 +893,7 @@ public final class WheelSeeController: ObservableObject {
             for dev in devices {
                 bundle.engine.registerDevice(dev)
             }
-            bundle.engine.updateVerticalDriverPID(bundle.engine.preferences.verticalCompatibilityEnabled ? verifiedDriverPID : nil)
+            bundle.engine.updateVerticalDriverPID(bundle.engine.preferences.verticalCompatibilityEnabled ? verifiedDriverPID : nil, currentOSVersion: currentOS)
             return bundle.engine.tryAutoRebind(
                 nowUptimeNs: DispatchTime.now().uptimeNanoseconds,
                 currentOSVersion: currentOS,
@@ -1012,7 +1012,7 @@ public final class WheelSeeController: ObservableObject {
             guard !bundle.engine.isSuspended else {
                 return (true, false)
             }
-            bundle.engine.updateVerticalDriverPID(bundle.engine.preferences.verticalCompatibilityEnabled ? verifiedDriverPID : nil)
+            bundle.engine.updateVerticalDriverPID(bundle.engine.preferences.verticalCompatibilityEnabled ? verifiedDriverPID : nil, currentOSVersion: currentOS)
             let didRebind = bundle.engine.tryAutoRebind(
                 nowUptimeNs: DispatchTime.now().uptimeNanoseconds,
                 currentOSVersion: currentOS,
