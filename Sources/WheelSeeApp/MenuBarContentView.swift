@@ -271,6 +271,9 @@ struct MenuBarContentView: View {
                 .font(.caption2)
                 .accessibilityHint("Collects local aggregate scroll routing counts only. No personal input or device identifiers are saved.")
                 if let report = controller.routingDiagnosticsReport {
+                    Text("Observed input: \(report.selectedHIDHorizontal) selected HID horizontal, \(report.selectedHIDVertical) vertical, \(report.selectedHIDPPReports) selected HID++ reports (\(report.selectedHIDPPRotations) rotations).")
+                        .font(.caption2)
+                        .fixedSize(horizontal: false, vertical: true)
                     Text("Test: \(report.seen) seen, \(report.zoomPosted) zoom posts, \(report.consumed) consumed, \(report.neutralized) zeroed copies, \(report.original) original (\(report.horizontalOriginal) horizontal, \(report.verticalOrMixedOriginal) vertical/mixed, \(report.momentumOriginal) momentum), \(report.copyFailed) copy failures, \(report.emitFailed) emit failures, \(report.cancelledBeforeRoute) cancelled.")
                         .font(.caption2)
                         .fixedSize(horizontal: false, vertical: true)

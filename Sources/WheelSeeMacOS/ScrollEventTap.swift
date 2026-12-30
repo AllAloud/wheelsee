@@ -7,6 +7,10 @@ import WheelSeeCore
 /// Opt-in, in-memory aggregate only. No event sequences, timestamps, identities,
 /// delta values or content are retained. Each active tap generation owns its report.
 public struct ScrollRoutingDiagnostics: Equatable, Sendable {
+    public var selectedHIDHorizontal: UInt64 = 0
+    public var selectedHIDVertical: UInt64 = 0
+    public var selectedHIDPPReports: UInt64 = 0
+    public var selectedHIDPPRotations: UInt64 = 0
     public var seen: UInt64 = 0
     public var verticalOrMixedOriginal: UInt64 = 0
     public var momentumOriginal: UInt64 = 0

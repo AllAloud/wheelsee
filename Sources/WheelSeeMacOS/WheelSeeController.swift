@@ -26,6 +26,7 @@ private struct EngineStateBundle {
     var calibrationGeneration: UInt64 = 0
     var lastRecoverySignalNs: UInt64 = 0
     var lastHorizontalPassThroughReason: PassThroughReason?
+    var routingInputEvidence: ScrollRoutingDiagnostics?
 }
 
 /// Main-actor coordinator binding the pure `ZoomClassifierEngine` to the macOS adapters,
@@ -134,11 +135,28 @@ public final class WheelSeeController: ObservableObject {
                 onRawSample: { sample in
                     storage.withLock { bundle in
                         bundle.engine.recordRawHIDSample(sample)
+                        if bundle.routingInputEvidence != nil,
+                           bundle.engine.calibration?.registryEntryID == sample.registryEntryID,
+                           sample.rawDelta != 0 {
+                            if sample.axis == .horizontal {
+                                bundle.routingInputEvidence?.selectedHIDHorizontal &+= 1
+                            } else {
+                                bundle.routingInputEvidence?.selectedHIDVertical &+= 1
+                            }
+                        }
                     }
                 },
                 onHIDPPSample: { [weak self] sample in
                     let shouldRecover = storage.withLock { bundle -> Bool in
                         bundle.engine.recordHIDPPThumbWheelSample(sample)
+                        if bundle.routingInputEvidence != nil,
+                           let cal = bundle.engine.calibration,
+                           cal.registryEntryID == sample.registryEntryID,
+                           cal.hidppDeviceIndex == sample.deviceIndex,
+                           cal.hidppFeatureIndex == sample.featureIndex {
+                            bundle.routingInputEvidence?.selectedHIDPPReports &+= 1
+                            if sample.delta != 0 { bundle.routingInputEvidence?.selectedHIDPPRotations &+= 1 }
+                        }
                         if bundle.calibrationAccumulator != nil {
                             if bundle.recentHIDPPSamples.count >= 32 {
                                 bundle.recentHIDPPSamples.removeFirst()
@@ -640,12 +658,22 @@ public final class WheelSeeController: ObservableObject {
     public func beginRoutingDiagnostics() {
         guard let tap = scrollTap, tap.isRunning, tap.mode == .active else { return }
         tap.beginRoutingDiagnostics()
+        engineStorage.withLock { $0.routingInputEvidence = ScrollRoutingDiagnostics() }
         routingDiagnosticsReport = nil
         routingDiagnosticsActive = true
     }
 
     public func endRoutingDiagnostics() {
-        routingDiagnosticsReport = scrollTap?.endRoutingDiagnostics()
+        let input = engineStorage.withLock { bundle -> ScrollRoutingDiagnostics? in
+            defer { bundle.routingInputEvidence = nil }
+            return bundle.routingInputEvidence
+        }
+        var report = scrollTap?.endRoutingDiagnostics()
+        report?.selectedHIDHorizontal = input?.selectedHIDHorizontal ?? 0
+        report?.selectedHIDVertical = input?.selectedHIDVertical ?? 0
+        report?.selectedHIDPPReports = input?.selectedHIDPPReports ?? 0
+        report?.selectedHIDPPRotations = input?.selectedHIDPPRotations ?? 0
+        routingDiagnosticsReport = report
         routingDiagnosticsActive = false
     }
 
@@ -1027,6 +1055,7 @@ public final class WheelSeeController: ObservableObject {
 
     private func syncPublishedState() {
         if routingDiagnosticsActive && !(scrollTap?.isRunning ?? false) {
+            engineStorage.withLock { $0.routingInputEvidence = nil }
             routingDiagnosticsActive = false
         }
         let snap = engineStorage.withLock { bundle in
