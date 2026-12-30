@@ -35,7 +35,7 @@ make_bundle() {
 </dict></plist>
 PLIST
 }
-get_dr() { codesign -d -r - "$1" 2>&1 | sed -n 's/^designated => //p'; }
+get_dr() { codesign -d -r - "$1" 2>&1 | sed -n 's/^[[:space:]]*designated[[:space:]]*=>[[:space:]]*//p'; }
 get_cdhash() { codesign -dv --verbose=4 "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
 show_sig() {
   local label="$1" app="$2"
@@ -95,7 +95,12 @@ for name in adhoc1 adhoc2; do
   show_sig "$name" "$work/$name.app"
 done
 ad1="$(get_dr "$work/adhoc1.app")"; ad2="$(get_dr "$work/adhoc2.app")"
-[[ -n "$ad1" && -n "$ad2" ]]
+# Some macOS versions emit "designated => cdhash ..." only for explicit
+# requirements; use the actual observed CDHash as the equivalent ad-hoc
+# binding when no textual designated requirement can be extracted.
+if [[ -z "$ad1" ]]; then ad1="cdhash H"$(get_cdhash "$work/adhoc1.app")""; fi
+if [[ -z "$ad2" ]]; then ad2="cdhash H"$(get_cdhash "$work/adhoc2.app")""; fi
+echo "ADHOC_MATCH_REQUIREMENT $ad1"
 [[ "$(get_cdhash "$work/adhoc1.app")" != "$(get_cdhash "$work/adhoc2.app")" ]]
 check_req adhoc_self "$work/adhoc1.app" "$ad1"
 if check_req adhoc_cross_1_to_2 "$work/adhoc2.app" "$ad1"; then
