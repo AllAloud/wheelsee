@@ -20,3 +20,19 @@ zoom against page offset on the owned fixture, slow/fast both signs, real
 vertical momentum, other mouse and trackpad, plus disconnect/reconnect and
 driver start/quit. Keep Options+ vertical compatibility off while using
 OpenLogi. No support claim beyond actual exact tested device/transport/OS.
+
+## Reversible owner-operated driver handoff
+
+Keep both applications installed if desired, but only one should control the
+receiver. Before testing OpenLogi, quit Options+ and confirm its background
+agent is not running; if the agent automatically restarts, the owner can
+temporarily disable Logitech's background item in System Settings → General →
+Login Items & Extensions, noting the original setting. Logitech custom
+mappings may stop while its agent is inactive. Use Activity Monitor or a
+read-only process check to confirm the handoff; do not kill unrelated
+processes or disable extensions blindly. When finished, quit OpenLogi
+including its agent, restore Logitech's original background setting and
+start Options+ if desired. Restore the original thumbwheel assignment if
+the owner changed it. WheelSee never performs these actions, changes
+permissions or modifies either driver. Apple's system prompts remain
+user-controlled. If both agents appear, the paired route is unavailable.
