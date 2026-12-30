@@ -70,7 +70,8 @@ final class WheelSeeUpdater: NSObject, ObservableObject {
 extension WheelSeeUpdater: SPUUpdaterDelegate {
     func updater(_ updater: SPUUpdater, shouldProceedWithUpdate updateItem: SUAppcastItem,
                  updateCheck: SPUUpdateCheck) throws {
-        guard policy?.accepts(build: updateItem.versionString, fileURL: updateItem.fileURL,
+        guard updateItem.installationType == "application",
+              policy?.accepts(build: updateItem.versionString, fileURL: updateItem.fileURL,
                               contentLength: updateItem.contentLength) == true else {
             throw NSError(domain: "WheelSee.UpdatePolicy", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "The update is not a newer package for this WheelSee architecture."

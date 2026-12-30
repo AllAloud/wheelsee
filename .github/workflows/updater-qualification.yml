@@ -31,3 +31,5 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print SURequireSignedFeed' build/WheelSee.app/Contents/Info.plist
           /usr/libexec/PlistBuddy -c 'Print SUVerifyUpdateBeforeExtraction' build/WheelSee.app/Contents/Info.plist
           /usr/libexec/PlistBuddy -c 'Print SURequireFeedBundleIdentifier' build/WheelSee.app/Contents/Info.plist
+      - name: Exercise the actual Sparkle metadata check and signed tamper fixture
+        run: ./scripts/research/probe-sparkle-update.sh
