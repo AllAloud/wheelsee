@@ -792,8 +792,16 @@ public final class WheelSeeController: ObservableObject {
            preferences.verticalCompatibilityProfile != nil
             || preferences.autoRebindCalibration?.attributionMode == .hidppThumbWheelCorrelation
             || preferences.verifiedProfiles.contains(where: { $0.attributionMode == .hidppThumbWheelCorrelation }) {
-            let context: VerifiedDriverContext = !detected.presence.scanComplete || detected.presence.openLogiCount > 0
-                ? .ambiguous : VerifiedDriverContext(verifiedPIDs: detected.optionsPlusPIDs)
+            let context: VerifiedDriverContext
+            if !detected.presence.scanComplete
+                || detected.presence.openLogiCount > 1
+                || (detected.presence.openLogiCount > 0 && !detected.optionsPlusPIDs.isEmpty) {
+                context = .ambiguous
+            } else if detected.presence.openLogiCount == 1 {
+                context = .openLogiCandidate
+            } else {
+                context = VerifiedDriverContext(verifiedPIDs: detected.optionsPlusPIDs)
+            }
             engineStorage.withLock { bundle in
                 bundle.engine.reconcileVerifiedDriverContext(context)
                 if bundle.lastObservedVerticalPID != detected.optionsPlusPIDs.first

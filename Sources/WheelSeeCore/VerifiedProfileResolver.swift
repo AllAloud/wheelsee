@@ -3,7 +3,7 @@ import Foundation
 /// A nil PID is insufficient: multiple matching processes are ambiguous,
 /// not evidence the Logitech driver is absent.
 public enum VerifiedDriverContext: Equatable, Sendable {
-    case unknown, absent, uniquelyVerified(Int32), ambiguous
+    case unknown, absent, uniquelyVerified(Int32), openLogiCandidate, ambiguous
 
     public init(verifiedPIDs: Set<Int32>) {
         let positive = verifiedPIDs.filter { $0 > 0 }
@@ -50,7 +50,7 @@ public enum VerifiedProfileResolver {
         switch driver {
         case .unknown: return primary.persistedProfile()
         case .uniquelyVerified(let pid): return pid > 0 ? options : nil
-        case .absent: return admitted.first { $0.attributionMode == .directSenderID }
+        case .absent, .openLogiCandidate: return admitted.first { $0.attributionMode == .directSenderID }
         case .ambiguous: return nil
         }
     }
