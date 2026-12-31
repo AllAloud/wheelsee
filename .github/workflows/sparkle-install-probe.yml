@@ -1,7 +1,7 @@
 name: Disposable Sparkle install and relaunch probe
 on:
   push:
-    branches: [research/sparkle-install-relaunch]
+    branches: [research/sparkle-install-relaunch, feat/qualify-wheelsee-020-candidate]
     paths:
       - scripts/research/probe-sparkle-install.sh
       - scripts/research/sparkle-install-probe.m

@@ -96,6 +96,21 @@ for i in {1..20}; do curl -fsS http://localhost:18764/ >/dev/null && break; slee
 hash5="$(shasum -a 256 "$app/Contents/MacOS/Probe" | cut -d' ' -f1)"
 hash6="$(shasum -a 256 "$work/staged/$name/Contents/MacOS/Probe" | cut -d' ' -f1)"
 [[ "$hash5" != "$hash6" ]]
+# A signed, valid choice dismissed at the real update prompt must neither fetch
+# nor replace the application. Complete that cycle before the remaining tests.
+cp "$work/Fixture.zip" "$work/http/Fixture.zip"
+touch "$work/dismiss-request"
+"$app/Contents/MacOS/Probe" >"$work/dismiss.log" 2>&1 &
+probe_pid=$!
+for i in {1..120}; do [[ -e "$work/dismiss-finished" || -e "$work/update-failed" ]] && break; sleep .5; done
+[[ -f "$work/dismiss-selected" && -f "$work/dismiss-finished" && ! -e "$work/update-failed" ]]
+[[ ! -e "$work/ready" && ! -e "$work/new-relaunched" && ! -e "$work/extraction-started" ]]
+[[ "$(shasum -a 256 "$app/Contents/MacOS/Probe" | cut -d' ' -f1)" == "$hash5" ]]
+if grep -q 'GET /Fixture.zip' "$work/server.log"; then echo "Unexpected download after dismissal"; exit 1; fi
+wait "$probe_pid"
+probe_pid=""
+rm -f "$work/dismiss-request" "$work/dismiss-selected" "$work/dismiss-finished" "$work/selected" "$work/old-disarmed-before-termination"
+echo "REAL_INSTALL user_dismissal_no_download_or_replacement"
 # Modify a byte without changing the byte count: feed remains valid, archive does not.
 cp "$work/Fixture.zip" "$work/http/Fixture.zip"
 python3 - "$work/http/Fixture.zip" <<'PY'

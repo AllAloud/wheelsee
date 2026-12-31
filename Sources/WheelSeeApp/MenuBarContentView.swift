@@ -50,6 +50,10 @@ struct MenuBarContentView: View {
                     get: { updater.automaticInstall }, set: { updater.setAutomaticInstall($0) }))
                     .disabled(!updater.automaticChecks)
                 Button("Check for Updates…") { updater.checkNow() }
+                    .disabled(!updater.canCheck)
+                Divider()
+            } else if updater.configurationUnavailable {
+                Text("Updates unavailable in this build.").font(.caption).foregroundStyle(.secondary)
                 Divider()
             }
             footerActions

@@ -10,9 +10,12 @@ final class WheelSeeUpdater: NSObject, ObservableObject {
     @Published private(set) var available = false
     @Published private(set) var automaticChecks = false
     @Published private(set) var automaticInstall = false
+    @Published private(set) var canCheck = false
+    @Published private(set) var configurationUnavailable = false
     #if WHEELSEE_UPDATER
     private var standard: SPUStandardUpdaterController?
     private var policy: UpdatePolicy?
+    private var observations: [NSKeyValueObservation] = []
     #endif
 
     func start() {
@@ -31,19 +34,41 @@ final class WheelSeeUpdater: NSObject, ObservableObject {
               info["SUVerifyUpdateBeforeExtraction"] as? Bool == true,
               info["SURequireFeedBundleIdentifier"] as? Bool == true,
               let verified = UpdatePolicy(feed: feed, publicKey: key, build: build, architecture: architecture)
-        else { return }
+        else { configurationUnavailable = true; return }
         policy = verified
         let updater = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
-        updater.startUpdater()
+        // An explicit privacy invariant, not a preference exposed to users.
+        if updater.updater.sendsSystemProfile { updater.updater.sendsSystemProfile = false }
+        do {
+            try updater.updater.start()
+        } catch {
+            policy = nil
+            configurationUnavailable = true
+            return
+        }
         standard = updater
-        automaticChecks = updater.updater.automaticallyChecksForUpdates
-        automaticInstall = automaticChecks && updater.updater.automaticallyDownloadsUpdates
+        configurationUnavailable = false
         available = true
+        // Sparkle's own update UI may change persisted settings; reflect them
+        // rather than maintaining a second preference authority.
+        observations = [
+            updater.updater.observe(\.automaticallyChecksForUpdates, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in self?.refreshSettings() }
+            },
+            updater.updater.observe(\.automaticallyDownloadsUpdates, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in self?.refreshSettings() }
+            },
+            updater.updater.observe(\.canCheckForUpdates, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in self?.refreshSettings() }
+            }
+        ]
+        refreshSettings()
         #endif
     }
 
     func checkNow() {
         #if WHEELSEE_UPDATER
+        guard canCheck else { return }
         standard?.checkForUpdates(nil)
         #endif
     }
@@ -53,15 +78,24 @@ final class WheelSeeUpdater: NSObject, ObservableObject {
         guard let updater = standard?.updater else { return }
         if !enabled { setAutomaticInstall(false) }
         updater.automaticallyChecksForUpdates = enabled
-        automaticChecks = updater.automaticallyChecksForUpdates
+        refreshSettings()
         #endif
     }
 
     func setAutomaticInstall(_ enabled: Bool) {
         #if WHEELSEE_UPDATER
         guard let updater = standard?.updater else { return }
-        updater.automaticallyDownloadsUpdates = enabled && automaticChecks
-        automaticInstall = updater.automaticallyDownloadsUpdates
+        updater.automaticallyDownloadsUpdates = enabled && updater.automaticallyChecksForUpdates
+        refreshSettings()
+        #endif
+    }
+
+    private func refreshSettings() {
+        #if WHEELSEE_UPDATER
+        guard let updater = standard?.updater else { return }
+        automaticChecks = updater.automaticallyChecksForUpdates
+        automaticInstall = automaticChecks && updater.automaticallyDownloadsUpdates
+        canCheck = updater.canCheckForUpdates
         #endif
     }
 }
@@ -69,6 +103,7 @@ final class WheelSeeUpdater: NSObject, ObservableObject {
 #if WHEELSEE_UPDATER
 extension WheelSeeUpdater: SPUUpdaterDelegate {
     func feedURLString(for updater: SPUUpdater) -> String? { policy?.feedURL.absoluteString }
+    func allowedChannels(for updater: SPUUpdater) -> Set<String> { [] }
 
     func updater(_ updater: SPUUpdater, shouldProceedWithUpdate updateItem: SUAppcastItem,
                  updateCheck: SPUUpdateCheck) throws {

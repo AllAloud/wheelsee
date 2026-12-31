@@ -69,7 +69,7 @@ feed() {
 <?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>
 <title>Disposable signed update fixture</title>
-<sparkle:bundleIdentifier>org.allaloud.wheelsee.disposable-updater-probe</sparkle:bundleIdentifier>
+<sparkle:bundleIdentifier>${2:-org.allaloud.wheelsee.disposable-updater-probe}</sparkle:bundleIdentifier>
 <item><title>$1</title><sparkle:version>$1</sparkle:version>
 <sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>
 <enclosure url="http://localhost:18763/Archive-arm64.zip" sparkle:edSignature="$signature" length="$length" type="application/octet-stream"/>
@@ -94,5 +94,9 @@ echo "UPDATE_ENTRYPOINT tampered_feed_rejected PASS"
 feed 4
 "$app/Contents/MacOS/Probe" notfound
 echo "UPDATE_ENTRYPOINT downgrade_rejected PASS"
+# A genuinely signed feed for a different bundle must not be admitted.
+feed 6 org.allaloud.wheelsee.disposable-other-product
+"$app/Contents/MacOS/Probe" notfound
+echo "UPDATE_ENTRYPOINT wrong_bundle_rejected PASS"
 # The archive was never fetched/installed. No real update/relaunch claim.
 if grep -q 'GET /Archive-' "$work/server.log"; then echo "Unexpected archive fetch"; exit 1; fi

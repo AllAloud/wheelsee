@@ -45,7 +45,21 @@ static void marker(NSString *name, NSString *contents) {
         return;
     }
     marker(@"selected", item.versionString);
+    if ([[NSFileManager defaultManager] fileExistsAtPath:[basePath stringByAppendingPathComponent:@"dismiss-request"]]) {
+        marker(@"dismiss-selected", @"1");
+        reply(SPUUserUpdateChoiceDismiss);
+        return;
+    }
     reply(SPUUserUpdateChoiceInstall);
+}
+- (void)updater:(SPUUpdater *)updater didFinishUpdateCycleForUpdateCheck:(SPUUpdateCheck)check error:(NSError *)error {
+    (void)updater;
+    (void)check;
+    (void)error;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:[basePath stringByAppendingPathComponent:@"dismiss-selected"]]) {
+        marker(@"dismiss-finished", @"1");
+        [NSApp terminate:nil];
+    }
 }
 - (void)showUpdateReleaseNotesWithDownloadData:(SPUDownloadData *)data { (void)data; }
 - (void)showUpdateReleaseNotesFailedToDownloadWithError:(NSError *)error { (void)error; }
