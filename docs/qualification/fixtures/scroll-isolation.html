@@ -2,13 +2,48 @@
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>WheelSee local scroll isolation test</title>
 <style>body{font:18px system-ui;margin:1rem;color:#151b20;background:#f5f7fa} main{display:flex;gap:1rem} section{flex:1;min-width:0}.pane{height:55vh;overflow:scroll;border:3px solid #164b72;background:white}.grid{width:1600px;height:1400px;background:repeating-linear-gradient(0deg,transparent 0 49px,#b6c9da 49px 50px),repeating-linear-gradient(90deg,#fff 0 49px,#b6c9da 49px 50px);padding:20px} output{display:block;font-size:1.1rem;font-variant-numeric:tabular-nums}button{font:inherit;padding:.5rem} @media(max-width:600px){main{display:block}.pane{height:30vh}}</style>
-<h1>Scroll isolation test</h1><p>Owned offline fixture. Logical horizontal and vertical offsets are independent of screen magnification. Start each trial with Reset. Move pointer between panes as described in the runbook; do not enable any browser-specific zoom.</p>
-<button id="reset">Reset offsets and event counts</button><main>
-<section><h2>Left pane</h2><output id="lo">x: 0 y: 0</output><div class="pane" id="left" tabindex="0" aria-label="Left scroll pane"><div class="grid">Left scrollable grid</div></div></section>
-<section><h2>Right pane</h2><output id="ro">x: 0 y: 0</output><div class="pane" id="right" tabindex="0" aria-label="Right scroll pane"><div class="grid">Right scrollable grid</div></div></section>
+<h1>Scroll isolation test</h1><p>Owned offline fixture. Logical document offsets are independent of native screen magnification. Reset to the center, then roll the thumbwheel in either direction. Test regular wheel over either pane separately. No browser zoom, network, saved inputs or coordinates.</p>
+<button id="reset">Reset both panes to center</button> <span id="ready" role="status">Preparing…</span>
+<main>
+<section><h2>Left pane</h2><output id="lo" aria-label="Left pane results"></output><div class="pane" id="left" tabindex="0" aria-label="Left scroll pane"><div class="grid">Left scrollable grid</div></div></section>
+<section><h2>Right pane</h2><output id="ro" aria-label="Right pane results"></output><div class="pane" id="right" tabindex="0" aria-label="Right scroll pane"><div class="grid">Right scrollable grid</div></div></section>
 </main><script>
 const panes = [[document.querySelector('#left'), document.querySelector('#lo')],[document.querySelector('#right'), document.querySelector('#ro')]];
-let counts = [0,0]; function draw(i){const [pane,out]=panes[i];out.textContent=`x: ${pane.scrollLeft.toFixed(1)} y: ${pane.scrollTop.toFixed(1)} | scroll callbacks: ${counts[i]}`;}
-panes.forEach(([pane],i)=>pane.addEventListener('scroll',()=>{counts[i]++;draw(i);},{passive:true}));
-document.querySelector('#reset').addEventListener('click',()=>{panes.forEach(([pane],i)=>{pane.scrollLeft=0;pane.scrollTop=0;counts[i]=0;draw(i);});});
+const resetButton = document.querySelector('#reset'), ready = document.querySelector('#ready');
+let settling = true, generation = 0;
+const states = panes.map(()=>({x:0,y:0,movedX:0,movedY:0,horizontal:0,mixed:0,vertical:0}));
+function draw(i) {
+ const [pane,out]=panes[i], s=states[i];
+ out.textContent=`Offset from center: x ${(pane.scrollLeft-s.x).toFixed(1)}, y ${(pane.scrollTop-s.y).toFixed(1)} | document movements: x ${s.movedX}, y ${s.movedY} | wheel callbacks: horizontal ${s.horizontal}, mixed ${s.mixed}, vertical ${s.vertical}`;
+}
+let previous = panes.map(()=>({x:0,y:0}));
+panes.forEach(([pane],i)=>{
+ pane.addEventListener('scroll',()=>{
+  if(settling) return;
+  const s=states[i], p=previous[i], x=pane.scrollLeft, y=pane.scrollTop;
+  if(x!==p.x) s.movedX++; if(y!==p.y) s.movedY++;
+  previous[i]={x,y}; draw(i);
+ },{passive:true});
+ pane.addEventListener('wheel',e=>{
+  if(settling) return;
+  const s=states[i], x=e.deltaX!==0, y=e.deltaY!==0||e.deltaZ!==0;
+  if(x&&y) s.mixed++; else if(x) s.horizontal++; else if(y) s.vertical++;
+  // Only axis presence is counted. No event history, actual deltas, source,
+  // pointer, keys or timestamps are retained or transmitted.
+  draw(i);
+ },{passive:true});
+});
+function reset(){
+ const ticket=++generation; settling=true; resetButton.disabled=true;
+ ready.textContent='Resetting…';
+ panes.forEach(([pane])=>{pane.scrollLeft=(pane.scrollWidth-pane.clientWidth)/2;pane.scrollTop=(pane.scrollHeight-pane.clientHeight)/2;});
+ requestAnimationFrame(()=>requestAnimationFrame(()=>{
+  if(ticket!==generation) return;
+  panes.forEach(([pane],i)=>{const x=pane.scrollLeft,y=pane.scrollTop;
+   states[i]={x,y,movedX:0,movedY:0,horizontal:0,mixed:0,vertical:0}; previous[i]={x,y}; draw(i);
+  });
+  settling=false; resetButton.disabled=false; ready.textContent='Ready';
+ }));
+}
+resetButton.addEventListener('click',reset); reset();
 </script></html>

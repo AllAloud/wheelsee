@@ -351,7 +351,7 @@ struct MenuBarContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Button(controller.routingDiagnosticsActive ? "Stop test and show counts" : "Start scroll isolation test") {
+                Button(controller.routingDiagnosticsActive ? "Stop test and show counts" : "Start 45-second scroll isolation test") {
                     if controller.routingDiagnosticsActive {
                         controller.endRoutingDiagnostics()
                     } else {
@@ -360,8 +360,13 @@ struct MenuBarContentView: View {
                 }
                 .disabled(!controller.operationalState.isActive && !controller.routingDiagnosticsActive)
                 .font(.caption2)
-                .accessibilityHint("Collects local aggregate scroll routing counts only. No personal input or device identifiers are saved.")
+                .accessibilityHint("Collects local aggregate scroll routing counts at two event stages for up to 45 seconds. No personal input or device identifiers are saved.")
                 if let report = controller.routingDiagnosticsReport {
+                    let late = report.annotatedScroll
+                    Text("Annotated-session observation: \(late.status.rawValue). Counts are not matched event identities.")
+                        .font(.caption2).fixedSize(horizontal: false, vertical: true)
+                    Text("Verified driver source: \(late.driver.horizontal) horizontal, \(late.driver.mixed) mixed (\(late.driver.horizontalMomentum) horizontal-bearing momentum); vertical \(late.driver.verticalFresh) fresh, \(late.driver.verticalContinuation) continuation, \(late.driver.verticalMomentum) momentum. Other sources: \(late.other.horizontal) horizontal, \(late.other.mixed) mixed, \(late.other.verticalFresh) fresh vertical, \(late.other.verticalContinuation) continuation, \(late.other.verticalMomentum) momentum.")
+                        .font(.caption2).fixedSize(horizontal: false, vertical: true)
                     Text("Backing scroll witness: \(report.backingScroll.attempted) selected copies, \(report.backingScroll.readable) readable, \(report.backingScroll.retainedHorizontal) nonzero horizontal, \(report.backingScroll.sharedObject) shared object, \(report.backingScroll.distinctObject) distinct object, \(report.backingScroll.originalChanged) original changed, \(report.backingScroll.absent) absent, \(report.backingScroll.unavailable) unavailable, \(report.backingScroll.otherTypeOrInvalid) other/invalid.")
                         .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
