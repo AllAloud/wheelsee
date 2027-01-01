@@ -66,7 +66,9 @@ public struct ScrollRoutingDiagnostics: Equatable, Sendable {
 public final class ScrollEventTap: @unchecked Sendable {
     public typealias EventCallback = @Sendable (ScrollEventSnapshot) -> ClassificationDecision
     public enum VerticalCompatibilityDecision: Sendable {
-        case notAttributed, geometryUnavailable, correctedTarget(CGPoint), correctedWindowTarget(CGPoint, VerticalWindowWitness)
+        case notAttributed, geometryUnavailable
+        case correctedTarget(CGPoint, @Sendable () -> Bool)
+        case correctedWindowTarget(CGPoint, VerticalWindowWitness, @Sendable () -> Bool)
     }
     public typealias VerticalCompatibilityHandler = @Sendable (ScrollEventSnapshot, CGPoint) -> VerticalCompatibilityDecision
     public typealias DiagnosticObserver = @Sendable (ScrollEventSnapshot) -> Void
@@ -568,21 +570,27 @@ public final class ScrollEventTap: @unchecked Sendable {
                         routingDiagnostics?.verticalCompatibilityAttributed &+= 1
                         routingDiagnostics?.verticalGeometryUnavailable &+= 1
                     }
-                case .correctedWindowTarget(let target, let witness):
+                case .correctedWindowTarget(let target, let witness, let isAuthorized):
                     lock.withLock {
                         routingDiagnostics?.verticalCompatibilityAttributed &+= 1
                         routingDiagnostics?.verticalWindowCandidates &+= 1
                     }
-                    if let corrected = Self.correctedVerticalWindowEvent(event, snapshot: snapshot,
-                        target: target, witness: witness), isCurrentRunningGeneration(eventGeneration) {
+                    if isAuthorized(),
+                       let corrected = Self.correctedVerticalWindowEvent(event, snapshot: snapshot,
+                        target: target, witness: witness), isCurrentRunningGeneration(eventGeneration),
+                       VerticalLocationPolicy.isFreshEvent(timestampNs: event.timestamp, nowNs: DispatchTime.now().uptimeNanoseconds),
+                       isAuthorized() {
                         recordRoute(snapshot, .verticalCorrected)
                         return Unmanaged.passRetained(corrected)
                     }
                     lock.withLock { routingDiagnostics?.verticalWindowRejected &+= 1 }
-                case .correctedTarget(let target):
+                case .correctedTarget(let target, let isAuthorized):
                     lock.withLock { routingDiagnostics?.verticalCompatibilityAttributed &+= 1 }
-                    if let corrected = Self.correctedVerticalLocationEvent(event, snapshot: snapshot, target: target),
-                       isCurrentRunningGeneration(eventGeneration) {
+                    if isAuthorized(),
+                       let corrected = Self.correctedVerticalLocationEvent(event, snapshot: snapshot, target: target),
+                       isCurrentRunningGeneration(eventGeneration),
+                       VerticalLocationPolicy.isFreshEvent(timestampNs: event.timestamp, nowNs: DispatchTime.now().uptimeNanoseconds),
+                       isAuthorized() {
                         recordRoute(snapshot, .verticalCorrected)
                         return Unmanaged.passRetained(corrected)
                     }

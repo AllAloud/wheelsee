@@ -1011,9 +1011,12 @@ public final class WheelSeeController: ObservableObject {
                     bundle.lastObservedVerticalPID = snapshot.sourceProcessID
                     return sample
                 }) else { return .notAttributed }
-                guard let target = geometry.target(sample: sample, event: point, now: snapshot.timestampNs)
+                guard let target = geometry.target(sample: sample, event: point,
+                    now: DispatchTime.now().uptimeNanoseconds)
                 else { return .geometryUnavailable }
-                return target.witness.map { .correctedWindowTarget(target.target, $0) } ?? .correctedTarget(target.target)
+                let authorized: @Sendable () -> Bool = { geometry.authorizes(target.authorization) }
+                return target.witness.map { .correctedWindowTarget(target.target, $0, authorized) }
+                    ?? .correctedTarget(target.target, authorized)
             },
             classifyHandler: { [weak self] snapshot in
                 let (decision, shouldCheck): (ClassificationDecision, Bool) = storage.withLock { bundle in
