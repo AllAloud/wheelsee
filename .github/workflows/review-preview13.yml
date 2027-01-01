@@ -1,0 +1,88 @@
+name: WheelSee preview 13 review-only packages
+
+on:
+  push:
+    branches: [research/review-preview13-packaging]
+    paths: [.github/workflows/review-preview13.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      WHEELSEE_VERSION: "0.2.0"
+      WHEELSEE_BUILD_NUMBER: "13"
+      WHEELSEE_ENABLE_UPDATER: "0"
+      WHEELSEE_SIGNING_MODE: adhoc
+      CODESIGN_IDENTITY: "-"
+      SOURCE_REVISION: d941217ba71633672deda0e569f02730081c41a6
+      SOURCE_TREE: c63c10d79b9e1a29e65dd73c596b09ad42d27bff
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d941217ba71633672deda0e569f02730081c41a6
+          persist-credentials: false
+      - name: Verify immutable qualified source and package without updater
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_REVISION" ]]
+          [[ "$(git rev-parse HEAD^{tree})" == "$SOURCE_TREE" ]]
+          [[ -z "$(git status --porcelain)" ]]
+          ./scripts/package-app.sh
+          arch="$(uname -m)"
+          app=build/WheelSee.app
+          archive="build/WheelSee-$WHEELSEE_VERSION-$arch.dmg"
+          work="$(mktemp -d "$RUNNER_TEMP/wheelsee-preview13.XXXXXXXX")"
+          mounted=0
+          cleanup() {
+              if [[ "$mounted" == 1 ]]; then hdiutil detach "$work/mount"; fi
+              rm -rf "$work"
+          }
+          trap cleanup EXIT
+          mkdir "$work/mount"
+          hdiutil verify "$archive"
+          hdiutil attach -readonly -nobrowse -mountpoint "$work/mount" "$archive"
+          mounted=1
+          verified="$work/mount/WheelSee.app"
+          [[ -L "$work/mount/Applications" && "$(readlink "$work/mount/Applications")" == /Applications ]]
+          codesign --verify --deep --strict "$verified"
+          codesign -dv --verbose=4 "$verified" 2>&1 | tee "$work/signing.txt"
+          grep -q '^Signature=adhoc$' "$work/signing.txt"
+          [[ "$(lipo -archs "$verified/Contents/MacOS/WheelSee")" == "$arch" ]]
+          [[ ! -e "$verified/Contents/Frameworks/Sparkle.framework" ]]
+          diff -r "$app" "$verified"
+          python3 - "$verified/Contents/Info.plist" <<'PY'
+          import plistlib, sys
+          with open(sys.argv[1], 'rb') as f:
+              info = plistlib.load(f)
+          assert info['CFBundleIdentifier'] == 'org.allaloud.wheelsee'
+          assert info['CFBundleShortVersionString'] == '0.2.0'
+          assert info['CFBundleVersion'] == '13'
+          assert not any(k.startswith('SU') for k in info), 'Unexpected updater configuration'
+          assert 'NSAppTransportSecurity' not in info
+          PY
+          mkdir review-preview
+          cp "$archive" "review-preview/WheelSee-0.2.0-preview13-$arch.dmg"
+          cp "$work/signing.txt" review-preview/signing.txt
+          (
+              printf 'source=%s\ntree=%s\narch=%s\nversion=0.2.0\nbuild=13\nsigning=adhoc-unnotarized\nupdater=disabled\n' "$SOURCE_REVISION" "$SOURCE_TREE" "$arch"
+              printf 'executable_sha256=%s\n' "$(shasum -a 256 "$verified/Contents/MacOS/WheelSee" | awk '{print $1}')"
+              printf 'plist_sha256=%s\n' "$(shasum -a 256 "$verified/Contents/Info.plist" | awk '{print $1}')"
+          ) > review-preview/provenance.txt
+          (cd review-preview && shasum -a 256 *.dmg signing.txt provenance.txt > SHA256SUMS)
+          hdiutil detach "$work/mount"
+          mounted=0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: wheelsee-preview13-${{ matrix.runner }}
+          path: review-preview/
+          if-no-files-found: error
+          retention-days: 7
