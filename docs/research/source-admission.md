@@ -111,3 +111,14 @@ SHA-256 0510ce38ba0f7404ea1898c90eb6126990f995fca74e6d0e6145651e5896fa68.
 MIT and upstream bundled acknowledgments in licenses/Sparkle-LICENSE.txt.
 No source copied; use published API and official binary only. No updater network
 activity without explicit valid packaging configuration; production HOLD pending ADR 0007.
+
+
+## Experimental same-window location reference (2027-01-01)
+
+Pinned BSD-2-Clause-style Apple WebKit header
+https://github.com/WebKit/WebKit/blob/2b067ff578ade4f1c1278693ab92fa5e28ac9dd4/Tools/TestRunnerShared/spi/CoreGraphicsTestSPI.h
+(Apple Inc., copyright 2016) documents the factual CGEventGetWindowLocation
+and CGEventSetWindowLocation ABI and field 51 window ID. No upstream
+implementation copied. Field 51 is read-only; private setter modifies only
+a proven same-window copy. No recipient authentication or routing-field writes.
+Actual macOS 27.2.1 in-memory experiment verifies setter readback, not delivery.

@@ -5,6 +5,52 @@ import XCTest
 @testable import WheelSeeMacOS
 
 final class WheelSeeMacOSTests: XCTestCase {
+    func testExperimentalWindowLocationCopyAndRecipientHold() throws {
+        let witness = VerticalWindowWitness(windowID: 9001, ownerPID: 9002,
+            bounds: CGRect(x: 360, y: 270, width: 500, height: 400))
+        XCTAssertEqual(witness.correctedLocal(originalGlobal: CGPoint(x: 400, y: 300),
+            originalLocal: CGPoint(x: 40, y: 30), targetGlobal: CGPoint(x: 460, y: 360)),
+            CGPoint(x: 100, y: 90))
+        XCTAssertEqual(witness.correctedLocal(originalGlobal: CGPoint(x: 400, y: 300),
+            originalLocal: CGPoint(x: 40, y: 370), targetGlobal: CGPoint(x: 460, y: 360)),
+            CGPoint(x: 100, y: 310))
+        XCTAssertNil(witness.correctedLocal(originalGlobal: CGPoint(x: 400, y: 300),
+            originalLocal: CGPoint(x: 40, y: 30), targetGlobal: CGPoint(x: 200, y: 200)))
+        XCTAssertNil(witness.correctedLocal(originalGlobal: CGPoint(x: 400, y: 300),
+            originalLocal: CGPoint(x: 5, y: 30), targetGlobal: CGPoint(x: 460, y: 360)))
+        XCTAssertNil(witness.correctedLocal(originalGlobal: CGPoint(x: 400, y: 470),
+            originalLocal: CGPoint(x: 40, y: 200), targetGlobal: CGPoint(x: 460, y: 360)))
+        for phase: Int64 in [0, 1, 2, 4] {
+            for delta: Int32 in [-10, 10] {
+                let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                    wheelCount: 1, wheel1: delta, wheel2: 0, wheel3: 0))
+                event.location = CGPoint(x: 400, y: 300)
+                event.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+                let originalLocal = CGPoint(x: 40, y: 30)
+                guard ws_spi_set_window_location(event, originalLocal) else {
+                    throw XCTSkip("Optional window-local SPI unavailable")
+                }
+                let snapshot = ScrollEventTap.snapshotEvent(event, timestampNs: 42)
+                XCTAssertNil(ScrollEventTap.correctedVerticalWindowEvent(event, snapshot: snapshot,
+                    target: CGPoint(x: 460, y: 360), witness: witness))
+                let copy = try XCTUnwrap(event.copy())
+                copy.location = CGPoint(x: 460, y: 360)
+                XCTAssertTrue(ws_spi_set_window_location(copy, CGPoint(x: 100, y: 90)))
+                var local = CGPoint.zero
+                XCTAssertTrue(ws_spi_read_window_location(copy, &local))
+                XCTAssertEqual(local, CGPoint(x: 100, y: 90))
+                XCTAssertEqual(copy.location, CGPoint(x: 460, y: 360))
+                XCTAssertTrue(ws_spi_read_window_location(event, &local))
+                XCTAssertEqual(local, originalLocal)
+                XCTAssertEqual(event.location, CGPoint(x: 400, y: 300))
+                XCTAssertEqual(ScrollEventTap.snapshotEvent(event, timestampNs: 42), snapshot)
+                XCTAssertEqual(copy.getIntegerValueField(.scrollWheelEventScrollPhase), phase)
+                XCTAssertEqual(copy.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
+                    event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
+            }
+        }
+    }
+
     func testNativeZoomEventConstructionAndField55ReadbackInMemory() {
         XCTAssertTrue(ws_spi_zoom_field_self_check())
         XCTAssertTrue(NativeZoomAdapter.performInMemorySelfCheck())
@@ -297,7 +343,7 @@ final class WheelSeeMacOSTests: XCTestCase {
         let reading = VerticalZoomGeometrySampler.Reading(sample: sample, sampledAt: 103_000_000,
             physical: physical, geometry: VerticalZoomGeometry(
                 display: CGRect(x: 0, y: 0, width: 1000, height: 800),
-                center: CGPoint(x: 500, y: 400), factor: 2))
+                center: CGPoint(x: 500, y: 400), factor: 2), useWindowLocation: false, witness: nil)
         XCTAssertEqual(reading.target(sample: sample, event: physical, now: 105_000_000), CGPoint(x: 350, y: 300))
         XCTAssertNil(reading.target(sample: sample, event: physical, now: 102_000_000), "late result")
         XCTAssertNil(reading.target(sample: sample, event: physical, now: 125_000_001), "stale raw sample")

@@ -61,6 +61,11 @@ bool ws_spi_compare_backing_identity(CGEventRef _Nonnull original, CGEventRef _N
 /// Read-only optional zoom geometry, no setter; false on unavailable/failure.
 bool ws_spi_read_zoom_geometry(CGPoint * _Nonnull center, double * _Nonnull factor);
 
+/// Optional private window-local coordinates; no recipient mutation or event posting.
+bool ws_spi_read_window_location(CGEventRef _Nonnull event, CGPoint * _Nonnull point);
+/// Caller must pass an owned copy and independently verify same recipient; readback only.
+bool ws_spi_set_window_location(CGEventRef _Nonnull copy, CGPoint point);
+
 /// Returns the raw CoreGraphics event type stored in private field 55,
 /// or -1 if `event` is NULL.
 int64_t ws_cgevent_get_raw_event_type(CGEventRef _Nullable event);

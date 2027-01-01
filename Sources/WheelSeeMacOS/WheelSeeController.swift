@@ -45,6 +45,7 @@ public final class WheelSeeController: ObservableObject {
     @Published public private(set) var lastHorizontalPassThroughReason: PassThroughReason?
     @Published public private(set) var verticalCompatibilityActive = false
     @Published public private(set) var verticalCompatibilityAvailable = false
+    @Published public private(set) var verticalCompatibilityGeometryStatus = "Waiting for verified vertical input."
     @Published public private(set) var verticalSetupRequested = false
     @Published public private(set) var verticalSetupCapturing = false
     @Published public private(set) var verticalSetupPositive = 0
@@ -479,6 +480,18 @@ public final class WheelSeeController: ObservableObject {
             return
         }
         refreshPermissions(userInitiated: true)
+    }
+
+    public func startAttendedVerticalTrial(useWindowLocation: Bool) {
+        guard !executableReplaced, preferences.verticalCompatibilityEnabled,
+              verticalCompatibilityActive else { return }
+        _ = verticalGeometry.startAttendedTrial(useWindowLocation: useWindowLocation)
+        verticalCompatibilityGeometryStatus = verticalGeometry.statusText
+    }
+
+    public func stopAttendedVerticalTrial() {
+        verticalGeometry.invalidate()
+        verticalCompatibilityGeometryStatus = verticalGeometry.statusText
     }
 
     public func setVerticalCompatibilityEnabled(_ enabled: Bool) {
@@ -1000,7 +1013,7 @@ public final class WheelSeeController: ObservableObject {
                 }) else { return .notAttributed }
                 guard let target = geometry.target(sample: sample, event: point, now: snapshot.timestampNs)
                 else { return .geometryUnavailable }
-                return .correctedTarget(target)
+                return target.witness.map { .correctedWindowTarget(target.target, $0) } ?? .correctedTarget(target.target)
             },
             classifyHandler: { [weak self] snapshot in
                 let (decision, shouldCheck): (ClassificationDecision, Bool) = storage.withLock { bundle in
@@ -1478,6 +1491,9 @@ public final class WheelSeeController: ObservableObject {
         if lastHorizontalPassThroughReason != snap.5 { lastHorizontalPassThroughReason = snap.5 }
         let compatibilityActive = snap.6 && (scrollTap?.isRunning ?? false) && scrollTap?.mode == .active
         if verticalCompatibilityActive != compatibilityActive { verticalCompatibilityActive = compatibilityActive }
+        let geometryStatus = compatibilityActive ? verticalGeometry.statusText
+            : "Inactive: verified mouse, driver, permissions or active tap unavailable."
+        if verticalCompatibilityGeometryStatus != geometryStatus { verticalCompatibilityGeometryStatus = geometryStatus }
         if verticalCompatibilityAvailable != snap.7 { verticalCompatibilityAvailable = snap.7 }
         let observed = compatibilityActive && snap.9 ? AttributionMode.hidppThumbWheelCorrelation : snap.8
         let status = MouseProfileStatus(driver: driverPresence, liveMode: snap.3?.attributionMode,
