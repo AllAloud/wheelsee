@@ -51,6 +51,13 @@ public struct ScrollRoutingDiagnostics: Equatable, Sendable {
     public var emitFailed: UInt64 = 0
     public var cancelledBeforeRoute: UInt64 = 0
     public var reasons: [PassThroughReason: UInt64] = Dictionary(uniqueKeysWithValues: PassThroughReason.allCases.map { ($0, 0) })
+    /// Reasons only for originals carrying a horizontal displacement. This
+    /// distinguishes meaningful leak candidates from ordinary vertical traffic.
+    public var horizontalOriginalReasons: [PassThroughReason: UInt64] = Dictionary(uniqueKeysWithValues: PassThroughReason.allCases.map { ($0, 0) })
+    public var tapDisabledByTimeout: UInt64 = 0
+    public var tapDisabledByUserInput: UInt64 = 0
+    public var tapReenableIssued: UInt64 = 0
+    public var tapRecoveryStopped: UInt64 = 0
 }
 
 /// Dedicated-runloop active session scroll-wheel CGEventTap.
@@ -74,6 +81,7 @@ public final class ScrollEventTap: @unchecked Sendable {
     public typealias DiagnosticObserver = @Sendable (ScrollEventSnapshot) -> Void
     public typealias TapDisabledHandler = @Sendable (UInt64) -> Bool
     public typealias EmitFailureHandler = @Sendable (String) -> Void
+    public typealias TapRecoveryStoppedHandler = @Sendable () -> Void
 
     public enum Mode: Sendable {
         case active
@@ -133,6 +141,7 @@ public final class ScrollEventTap: @unchecked Sendable {
     private let verticalCompatibilityHandler: VerticalCompatibilityHandler
     private let diagnosticObserver: DiagnosticObserver?
     private let tapDisabledHandler: TapDisabledHandler
+    private let tapRecoveryStoppedHandler: TapRecoveryStoppedHandler
     private let emitFailureHandler: EmitFailureHandler
 
     public init(
@@ -143,6 +152,7 @@ public final class ScrollEventTap: @unchecked Sendable {
         classifyHandler: @escaping EventCallback,
         diagnosticObserver: DiagnosticObserver? = nil,
         tapDisabledHandler: @escaping TapDisabledHandler,
+        tapRecoveryStoppedHandler: @escaping TapRecoveryStoppedHandler = {},
         emitFailureHandler: @escaping EmitFailureHandler
     ) {
         self.mode = mode
@@ -152,6 +162,7 @@ public final class ScrollEventTap: @unchecked Sendable {
         self.verticalCompatibilityHandler = verticalCompatibilityHandler
         self.diagnosticObserver = diagnosticObserver
         self.tapDisabledHandler = tapDisabledHandler
+        self.tapRecoveryStoppedHandler = tapRecoveryStoppedHandler
         self.emitFailureHandler = emitFailureHandler
     }
 
@@ -492,7 +503,12 @@ public final class ScrollEventTap: @unchecked Sendable {
                 default: break
                 }
             }
-            if let reason { routingDiagnostics?.reasons[reason, default: 0] &+= 1 }
+            if let reason {
+                routingDiagnostics?.reasons[reason, default: 0] &+= 1
+                if snapshot.hasNonZeroHorizontalAxis {
+                    routingDiagnostics?.horizontalOriginalReasons[reason, default: 0] &+= 1
+                }
+            }
         }
     }
 
@@ -524,16 +540,29 @@ public final class ScrollEventTap: @unchecked Sendable {
 
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             let nowNs = DispatchTime.now().uptimeNanoseconds
+            lock.withLock {
+                if type == .tapDisabledByTimeout {
+                    routingDiagnostics?.tapDisabledByTimeout &+= 1
+                } else {
+                    routingDiagnostics?.tapDisabledByUserInput &+= 1
+                }
+            }
             let allowReenable = tapDisabledHandler(nowNs)
             let reenabled: Bool = lock.withLock {
                 guard allowReenable, state == .running(eventGeneration), let port = machPort else {
+                    routingDiagnostics?.tapRecoveryStopped &+= 1
                     return false
                 }
                 CGEvent.tapEnable(tap: port, enable: true)
+                routingDiagnostics?.tapReenableIssued &+= 1
                 return true
             }
             if !reenabled {
                 cancelGeneration(eventGeneration)
+                // The controller previously scheduled its stop notification
+                // before the callback recorded the recovery result. Notify it
+                // afterward, only for the same policy-denied recovery path.
+                if !allowReenable { tapRecoveryStoppedHandler() }
             }
             return Unmanaged.passUnretained(event)
         }

@@ -38,3 +38,8 @@
 - [ ] 7.2 Verify geometry validity, stable snapshots, single-display full-screen gating, stale/missing result and already-mapped fail-open; preserve all scroll metadata.
 - [ ] 7.3 Owner-device read-only style/geometry validation and physical target routing, actual admission rate, unzoomed control, natural inertia and horizontal-only/vertical-only modes. No default enabling or release until disposition.
 - [ ] 7.4 Future first-run vertical-only setup: separately admit actual observed driver/selected-device correlation without thumbwheel zoom activation. Current candidate intentionally requires a previously attended Options+ profile; existing calibrated users can use independent vertical-only mode. No claim of first-run vertical-only setup.
+
+## 8. Horizontal-original / interruption discrimination
+- [x] Source audit latest build12 versus earlier owner report; identify explicit original paths and public-field/backing distinction, no physical cause established.
+- [ ] Exact native tests of finite extreme delta clamp, horizontal-bearing reason counts, policy-denied tap interruption and stopped aggregate receipt; retain all existing routing tests.
+- [ ] Attended opted-in short fixture trial on latest qualified candidate only if leakage recurs; inspect horizontal original-specific reason counts, copy/emit errors, tap interruption counters and backing readback separately. No private writes, phase discard or mixed/momentum interception.

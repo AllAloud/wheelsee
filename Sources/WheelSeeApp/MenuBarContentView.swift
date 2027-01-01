@@ -375,8 +375,10 @@ struct MenuBarContentView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Text("Vertical pointer deviation (near ≤16 points / 17–64 / >64 / stale): verified driver \(report.driverVerticalLocation.near)/\(report.driverVerticalLocation.intermediate)/\(report.driverVerticalLocation.far)/\(report.driverVerticalLocation.staleOrInvalid); other sources \(report.otherVerticalLocation.near)/\(report.otherVerticalLocation.intermediate)/\(report.otherVerticalLocation.far)/\(report.otherVerticalLocation.staleOrInvalid).")
                         .font(.caption2).fixedSize(horizontal: false, vertical: true)
+                    Text("Tap interruptions: \(report.tapDisabledByTimeout) timeout, \(report.tapDisabledByUserInput) user input; \(report.tapReenableIssued) re-enable requests, \(report.tapRecoveryStopped) stopped.")
+                        .font(.caption2).fixedSize(horizontal: false, vertical: true)
                     ForEach(PassThroughReason.allCases.filter { report.reasons[$0, default: 0] > 0 }, id: \.self) { reason in
-                        Text("\(reason.rawValue): \(report.reasons[reason, default: 0])")
+                        Text("\(reason.rawValue): \(report.reasons[reason, default: 0]) total, \(report.horizontalOriginalReasons[reason, default: 0]) horizontal")
                             .font(.caption2)
                     }
                 }

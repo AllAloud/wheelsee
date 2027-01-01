@@ -1092,28 +1092,28 @@ public final class WheelSeeController: ObservableObject {
                     }
                 }
             },
-            tapDisabledHandler: { [weak self] timestampNs in
+            tapDisabledHandler: { timestampNs in
                 // Exceptional disable/recovery only, never the normal input callback.
-                if binaryGuard?.isCurrent() == false {
-                    Task { @MainActor [weak self] in _ = self?.checkRunningExecutable() }
-                    return false
-                }
-                let allow = storage.withLock { bundle in
+                if binaryGuard?.isCurrent() == false { return false }
+                return storage.withLock { bundle in
                     bundle.engine.handleTapDisabled(at: timestampNs)
                 }
-                if !allow {
-                    Task { @MainActor [weak self] in
-                        self?.scrollTap = nil
-                        self?.syncPublishedState()
-                    }
+            },
+            tapRecoveryStoppedHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.checkRunningExecutable() else { return }
+                    guard self.scrollTap?.isRunning != true else { return }
+                    if self.routingDiagnosticsActive { self.endRoutingDiagnostics() }
+                    self.scrollTap = nil
+                    self.syncPublishedState()
                 }
-                return allow
             },
             emitFailureHandler: { [weak self] _ in
                 storage.withLock { bundle in
                     bundle.engine.invalidate(reason: .nativeRouteFailed)
                 }
                 Task { @MainActor [weak self] in
+                    if self?.routingDiagnosticsActive == true { self?.endRoutingDiagnostics() }
                     self?.scrollTap?.stop()
                     self?.scrollTap = nil
                     self?.syncPublishedState()
@@ -1342,6 +1342,7 @@ public final class WheelSeeController: ObservableObject {
         guard !executableReplaced else { return false }
         guard executableGuard?.isCurrent() != false else {
             executableReplaced = true
+            if routingDiagnosticsActive { endRoutingDiagnostics() }
             if verticalSetupRequested { stopVerticalSetup(keepRequested: false, message: "") }
             verticalGeometry.invalidate()
             scrollTap?.stop()
@@ -1468,8 +1469,9 @@ public final class WheelSeeController: ObservableObject {
 
     private func syncPublishedState() {
         if routingDiagnosticsActive && !(scrollTap?.isRunning ?? false) {
-            engineStorage.withLock { $0.routingInputEvidence = nil }
-            routingDiagnosticsActive = false
+            // Preserve the stopped generation's aggregate receipt while the
+            // tap is still owned; no new listeners, no raw input retained.
+            endRoutingDiagnostics()
         }
         let snap = engineStorage.withLock { bundle in
             (
