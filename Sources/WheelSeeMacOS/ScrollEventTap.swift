@@ -33,6 +33,7 @@ public struct ScrollRoutingDiagnostics: Equatable, Sendable {
     public var verticalWindowCandidates: UInt64 = 0
     public var verticalWindowRejected: UInt64 = 0
     public var backingScroll = BackingScrollProbeCounts()
+    public var annotatedScroll = AnnotatedScrollEvidence()
     public var verticalGeometryUnavailable: UInt64 = 0
     public var verticalCompatibilityAttributed: UInt64 = 0
     public var selectedHIDHorizontal: UInt64 = 0
@@ -51,6 +52,13 @@ public struct ScrollRoutingDiagnostics: Equatable, Sendable {
     public var emitFailed: UInt64 = 0
     public var cancelledBeforeRoute: UInt64 = 0
     public var reasons: [PassThroughReason: UInt64] = Dictionary(uniqueKeysWithValues: PassThroughReason.allCases.map { ($0, 0) })
+    /// Reasons only for originals carrying a horizontal displacement. This
+    /// distinguishes meaningful leak candidates from ordinary vertical traffic.
+    public var horizontalOriginalReasons: [PassThroughReason: UInt64] = Dictionary(uniqueKeysWithValues: PassThroughReason.allCases.map { ($0, 0) })
+    public var tapDisabledByTimeout: UInt64 = 0
+    public var tapDisabledByUserInput: UInt64 = 0
+    public var tapReenableIssued: UInt64 = 0
+    public var tapRecoveryStopped: UInt64 = 0
 }
 
 /// Dedicated-runloop active session scroll-wheel CGEventTap.
@@ -74,6 +82,7 @@ public final class ScrollEventTap: @unchecked Sendable {
     public typealias DiagnosticObserver = @Sendable (ScrollEventSnapshot) -> Void
     public typealias TapDisabledHandler = @Sendable (UInt64) -> Bool
     public typealias EmitFailureHandler = @Sendable (String) -> Void
+    public typealias TapRecoveryStoppedHandler = @Sendable () -> Void
 
     public enum Mode: Sendable {
         case active
@@ -121,6 +130,7 @@ public final class ScrollEventTap: @unchecked Sendable {
     private var histogram = LatencyHistogram(capacity: 4096)
     private var routingDiagnostics: ScrollRoutingDiagnostics?
     private var routingDiagnosticGeneration: UInt64 = 0
+    private var routingDiagnosticDeadlineNs: UInt64 = 0
     private var lastLocationProbeNs: UInt64 = 0
     private var locationProbePending = false
     private let diagnosticDriverPID: Int32?
@@ -132,7 +142,9 @@ public final class ScrollEventTap: @unchecked Sendable {
     private let classifyHandler: EventCallback
     private let verticalCompatibilityHandler: VerticalCompatibilityHandler
     private let diagnosticObserver: DiagnosticObserver?
+    private let annotatedDiagnosticObserver: (@Sendable (CGEvent) -> Void)?
     private let tapDisabledHandler: TapDisabledHandler
+    private let tapRecoveryStoppedHandler: TapRecoveryStoppedHandler
     private let emitFailureHandler: EmitFailureHandler
 
     public init(
@@ -142,7 +154,9 @@ public final class ScrollEventTap: @unchecked Sendable {
         verticalCompatibilityHandler: @escaping VerticalCompatibilityHandler = { _, _ in .notAttributed },
         classifyHandler: @escaping EventCallback,
         diagnosticObserver: DiagnosticObserver? = nil,
+        annotatedDiagnosticObserver: (@Sendable (CGEvent) -> Void)? = nil,
         tapDisabledHandler: @escaping TapDisabledHandler,
+        tapRecoveryStoppedHandler: @escaping TapRecoveryStoppedHandler = {},
         emitFailureHandler: @escaping EmitFailureHandler
     ) {
         self.mode = mode
@@ -151,7 +165,10 @@ public final class ScrollEventTap: @unchecked Sendable {
         self.classifyHandler = classifyHandler
         self.verticalCompatibilityHandler = verticalCompatibilityHandler
         self.diagnosticObserver = diagnosticObserver
+        // The late observer is strictly listen-only, never a second filter.
+        self.annotatedDiagnosticObserver = mode == .listenOnly ? annotatedDiagnosticObserver : nil
         self.tapDisabledHandler = tapDisabledHandler
+        self.tapRecoveryStoppedHandler = tapRecoveryStoppedHandler
         self.emitFailureHandler = emitFailureHandler
     }
 
@@ -218,8 +235,8 @@ public final class ScrollEventTap: @unchecked Sendable {
             let userInfo = retainedContext.toOpaque()
 
             guard let port = CGEvent.tapCreate(
-                tap: .cgSessionEventTap,
-                place: .headInsertEventTap,
+                tap: self.annotatedDiagnosticObserver == nil ? .cgSessionEventTap : .cgAnnotatedSessionEventTap,
+                place: self.annotatedDiagnosticObserver == nil ? .headInsertEventTap : .tailAppendEventTap,
                 options: tapOptions,
                 eventsOfInterest: mask,
                 callback: scrollEventTapCallback,
@@ -406,12 +423,13 @@ public final class ScrollEventTap: @unchecked Sendable {
         }
     }
 
-    public func beginRoutingDiagnostics() {
+    public func beginRoutingDiagnostics(deadlineNs: UInt64 = UInt64.max) {
         lock.withLock {
             routingDiagnosticGeneration &+= 1
             lastLocationProbeNs = 0
             locationProbePending = false
             routingDiagnostics = ScrollRoutingDiagnostics()
+            routingDiagnosticDeadlineNs = deadlineNs
         }
     }
 
@@ -421,9 +439,15 @@ public final class ScrollEventTap: @unchecked Sendable {
                 routingDiagnosticGeneration &+= 1
                 locationProbePending = false
                 routingDiagnostics = nil
+                routingDiagnosticDeadlineNs = 0
             }
             return routingDiagnostics
         }
+    }
+
+    /// Caller holds lock. Expiry retains the report without recording more input.
+    private var diagnosticsRecording: Bool {
+        routingDiagnostics != nil && DispatchTime.now().uptimeNanoseconds < routingDiagnosticDeadlineNs
     }
 
     /// Read-only opt-in probe: sample one fresh non-momentum vertical event per
@@ -436,7 +460,7 @@ public final class ScrollEventTap: @unchecked Sendable {
               snapshot.userData != WheelSeeEventConstants.originMarker,
               snapshot.eventTypeField55 != WheelSeeEventConstants.nativeZoomEventType else { return }
         let ticket = lock.withLock { () -> UInt64? in
-            guard routingDiagnostics != nil, !locationProbePending,
+            guard diagnosticsRecording, !locationProbePending,
                   lastLocationProbeNs == 0 || (snapshot.timestampNs >= lastLocationProbeNs
                       && snapshot.timestampNs - lastLocationProbeNs >= 100_000_000) else { return nil }
             locationProbePending = true
@@ -455,7 +479,7 @@ public final class ScrollEventTap: @unchecked Sendable {
             let now = DispatchTime.now().uptimeNanoseconds
             let age = now >= sampleTime ? now - sampleTime : UInt64.max
             self.lock.withLock {
-                guard self.routingDiagnosticGeneration == ticket, self.routingDiagnostics != nil else { return }
+                guard self.routingDiagnosticGeneration == ticket, self.diagnosticsRecording else { return }
                 self.locationProbePending = false
                 if driver {
                     self.routingDiagnostics?.driverVerticalLocation.observe(dx: Double(pointer.x - atEvent.x), dy: Double(pointer.y - atEvent.y), sampleAgeNs: age)
@@ -473,7 +497,7 @@ public final class ScrollEventTap: @unchecked Sendable {
     private func recordRoute(_ snapshot: ScrollEventSnapshot, _ outcome: RouteOutcome,
                              reason: PassThroughReason? = nil, posted: Bool = false) {
         lock.withLock {
-            guard routingDiagnostics != nil else { return }
+            guard diagnosticsRecording else { return }
             routingDiagnostics?.seen &+= 1
             if posted { routingDiagnostics?.zoomPosted &+= 1 }
             switch outcome {
@@ -492,7 +516,12 @@ public final class ScrollEventTap: @unchecked Sendable {
                 default: break
                 }
             }
-            if let reason { routingDiagnostics?.reasons[reason, default: 0] &+= 1 }
+            if let reason {
+                routingDiagnostics?.reasons[reason, default: 0] &+= 1
+                if snapshot.hasNonZeroHorizontalAxis {
+                    routingDiagnostics?.horizontalOriginalReasons[reason, default: 0] &+= 1
+                }
+            }
         }
     }
 
@@ -524,21 +553,41 @@ public final class ScrollEventTap: @unchecked Sendable {
 
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             let nowNs = DispatchTime.now().uptimeNanoseconds
+            lock.withLock {
+                guard diagnosticsRecording else { return }
+                if type == .tapDisabledByTimeout {
+                    routingDiagnostics?.tapDisabledByTimeout &+= 1
+                } else {
+                    routingDiagnostics?.tapDisabledByUserInput &+= 1
+                }
+            }
             let allowReenable = tapDisabledHandler(nowNs)
             let reenabled: Bool = lock.withLock {
                 guard allowReenable, state == .running(eventGeneration), let port = machPort else {
+                    if diagnosticsRecording { routingDiagnostics?.tapRecoveryStopped &+= 1 }
                     return false
                 }
                 CGEvent.tapEnable(tap: port, enable: true)
+                if diagnosticsRecording { routingDiagnostics?.tapReenableIssued &+= 1 }
                 return true
             }
             if !reenabled {
                 cancelGeneration(eventGeneration)
+                // The controller previously scheduled its stop notification
+                // before the callback recorded the recovery result. Notify it
+                // afterward, only for the same policy-denied recovery path.
+                if !allowReenable { tapRecoveryStoppedHandler() }
             }
             return Unmanaged.passUnretained(event)
         }
 
         guard type == .scrollWheel else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        if let annotatedDiagnosticObserver {
+            // No private field readback, classifier snapshot, or output path.
+            annotatedDiagnosticObserver(event)
             return Unmanaged.passUnretained(event)
         }
 
@@ -567,11 +616,13 @@ public final class ScrollEventTap: @unchecked Sendable {
                 case .notAttributed: break
                 case .geometryUnavailable:
                     lock.withLock {
+                        guard diagnosticsRecording else { return }
                         routingDiagnostics?.verticalCompatibilityAttributed &+= 1
                         routingDiagnostics?.verticalGeometryUnavailable &+= 1
                     }
                 case .correctedWindowTarget(let target, let witness, let isAuthorized):
                     lock.withLock {
+                        guard diagnosticsRecording else { return }
                         routingDiagnostics?.verticalCompatibilityAttributed &+= 1
                         routingDiagnostics?.verticalWindowCandidates &+= 1
                     }
@@ -583,9 +634,9 @@ public final class ScrollEventTap: @unchecked Sendable {
                         recordRoute(snapshot, .verticalCorrected)
                         return Unmanaged.passRetained(corrected)
                     }
-                    lock.withLock { routingDiagnostics?.verticalWindowRejected &+= 1 }
+                    lock.withLock { if diagnosticsRecording { routingDiagnostics?.verticalWindowRejected &+= 1 } }
                 case .correctedTarget(let target, let isAuthorized):
-                    lock.withLock { routingDiagnostics?.verticalCompatibilityAttributed &+= 1 }
+                    lock.withLock { if diagnosticsRecording { routingDiagnostics?.verticalCompatibilityAttributed &+= 1 } }
                     if isAuthorized(),
                        let corrected = Self.correctedVerticalLocationEvent(event, snapshot: snapshot, target: target),
                        isCurrentRunningGeneration(eventGeneration),
@@ -619,7 +670,7 @@ public final class ScrollEventTap: @unchecked Sendable {
         case .passThrough: break
         case .absorbSubUnitCarry, .emitNativeZoom:
             if shouldPreservePhase {
-                let probe = lock.withLock { routingDiagnostics != nil ? routingDiagnosticGeneration : nil }
+                let probe = lock.withLock { diagnosticsRecording ? routingDiagnosticGeneration : nil }
                 let backingBefore = probe == nil ? nil : BackingScrollReading(event: event)
                 guard let copy = Self.neutralizedHorizontalPhaseEvent(event, snapshot: snapshot) else {
                     recordRoute(snapshot, .copyFailed)
@@ -631,7 +682,7 @@ public final class ScrollEventTap: @unchecked Sendable {
                     let copyAfter = BackingScrollReading(event: copy)
                     let same = BackingScrollReading.sameBackingObject(original: event, copy: copy)
                     lock.withLock {
-                        guard routingDiagnosticGeneration == probe else { return }
+                        guard routingDiagnosticGeneration == probe, diagnosticsRecording else { return }
                         routingDiagnostics?.backingScroll.observe(before: backingBefore,
                             originalAfter: originalAfter, copyAfter: copyAfter, sameObject: same)
                     }

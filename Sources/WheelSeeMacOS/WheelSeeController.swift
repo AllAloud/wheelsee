@@ -28,6 +28,7 @@ private struct EngineStateBundle {
     var lastRecoverySignalNs: UInt64 = 0
     var lastHorizontalPassThroughReason: PassThroughReason?
     var routingInputEvidence: ScrollRoutingDiagnostics?
+    var routingEvidenceDeadlineNs: UInt64 = 0
     var lastObservedCalibration: SelectedDeviceCalibration?
     var lastObservedVerticalPID: Int32?
 }
@@ -127,6 +128,10 @@ public final class WheelSeeController: ObservableObject {
     private var hidMonitor: HIDDeviceMonitor?
     private var inputMonitorRecovery = InputMonitorRecoveryPolicy()
     private var scrollTap: ScrollEventTap?
+    private var annotatedDiagnosticTap: ScrollEventTap?
+    private var annotatedEvidence: LockedBox<AnnotatedScrollEvidence>?
+    private var annotatedDiagnosticDriverPID: Int32?
+    private var routingDiagnosticTimeout: Task<Void, Never>?
     private var permissionTimer: Timer?
     private var isTerminating = false
     private var wakeRecoveryTask: Task<Void, Never>?
@@ -201,6 +206,7 @@ public final class WheelSeeController: ObservableObject {
                     let shouldSample = storage.withLock { bundle -> Bool in
                         bundle.engine.recordRawHIDSample(sample)
                         if bundle.routingInputEvidence != nil,
+                           DispatchTime.now().uptimeNanoseconds < bundle.routingEvidenceDeadlineNs,
                            bundle.engine.calibration?.registryEntryID == sample.registryEntryID,
                            sample.rawDelta != 0 {
                             if sample.axis == .horizontal {
@@ -217,6 +223,7 @@ public final class WheelSeeController: ObservableObject {
                     let shouldRecover = storage.withLock { bundle -> Bool in
                         bundle.engine.recordHIDPPThumbWheelSample(sample)
                         if bundle.routingInputEvidence != nil,
+                           DispatchTime.now().uptimeNanoseconds < bundle.routingEvidenceDeadlineNs,
                            let cal = bundle.engine.calibration,
                            cal.registryEntryID == sample.registryEntryID,
                            cal.hidppDeviceIndex == sample.deviceIndex,
@@ -296,8 +303,7 @@ public final class WheelSeeController: ObservableObject {
         }
         // Quit ends all live interception immediately, but keeps the user's saved
         // enabled/disabled choice so Launch at Login can resume after restart.
-        scrollTap?.stop()
-        scrollTap = nil
+        stopScrollTap()
         preferencesStore.save(preferences)
         permissionTimer?.invalidate()
         permissionTimer = nil
@@ -322,8 +328,7 @@ public final class WheelSeeController: ObservableObject {
         recoveryTask = nil
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
-        scrollTap?.stop()
-        scrollTap = nil
+        stopScrollTap()
         engineStorage.withLock { bundle in
             bundle.calibrationGeneration &+= 1
             bundle.calibrationAccumulator = nil
@@ -378,8 +383,7 @@ public final class WheelSeeController: ObservableObject {
         if anyRouteReady {
             ensureScrollTapRunning(mode: .active)
         } else if !calibrationProgress.isCapturing {
-            scrollTap?.stop()
-            scrollTap = nil
+            stopScrollTap()
         }
         preferencesStore.save(preferences)
         scheduleRecoveryIfNeeded()
@@ -400,8 +404,7 @@ public final class WheelSeeController: ObservableObject {
             return
         }
         preferencesBeforeCalibration = preferences
-        scrollTap?.stop()
-        scrollTap = nil
+        stopScrollTap()
         engineStorage.withLock { bundle in
             bundle.engine.invalidate(reason: .driverOrTopologyChanged)
             bundle.calibrationGeneration &+= 1
@@ -425,8 +428,7 @@ public final class WheelSeeController: ObservableObject {
 
     private func stopVerticalSetup(keepRequested: Bool, message: String) {
         if verticalSetupCapturing {
-            scrollTap?.stop()
-            scrollTap = nil
+            stopScrollTap()
             let previous = preferencesBeforeCalibration
             preferencesBeforeCalibration = nil
             engineStorage.withLock { bundle in
@@ -507,8 +509,7 @@ public final class WheelSeeController: ObservableObject {
         preferencesStore.save(preferences)
         refreshPermissions(userInitiated: enabled)
         if !anyRouteReady && !calibrationProgress.isCapturing {
-            scrollTap?.stop()
-            scrollTap = nil
+            stopScrollTap()
             syncPublishedState()
         }
     }
@@ -545,8 +546,7 @@ public final class WheelSeeController: ObservableObject {
         // and clears saved auto-rebind state until fresh attended visual verification succeeds.
         updated.isEnabled = false
         updated.autoRebindCalibration = nil
-        scrollTap?.stop()
-        scrollTap = nil
+        stopScrollTap()
         engineStorage.withLock { bundle in
             bundle.engine.updatePreferences(updated)
             bundle.engine.invalidate(reason: .nativeRouteChanged)
@@ -564,8 +564,7 @@ public final class WheelSeeController: ObservableObject {
         recoveryTask = nil
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
-        scrollTap?.stop()
-        scrollTap = nil
+        stopScrollTap()
         engineStorage.withLock { bundle in
             bundle.calibrationAccumulator = nil
             var updated = bundle.engine.preferences
@@ -601,8 +600,7 @@ public final class WheelSeeController: ObservableObject {
         updated.selectedDeviceKey = device.localSelectionKey
         updated.selectedDeviceDisplayName = device.displayName
         updated.isEnabled = false
-        scrollTap?.stop()
-        scrollTap = nil
+        stopScrollTap()
         engineStorage.withLock { bundle in
             bundle.calibrationAccumulator = nil
             bundle.engine.updatePreferences(updated)
@@ -642,8 +640,7 @@ public final class WheelSeeController: ObservableObject {
         // Disable active interception during calibration so normal input is never disrupted.
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
-        scrollTap?.stop()
-        scrollTap = nil
+        stopScrollTap()
 
         let hasDuplicateReceivers = connectedDevices.filter {
             !$0.isBuiltInOrTrackpad
@@ -678,8 +675,7 @@ public final class WheelSeeController: ObservableObject {
     /// the recorded calibration accumulator.
     public func stopListening() {
         if !operationalState.isActive {
-            scrollTap?.stop()
-            scrollTap = nil
+            stopScrollTap()
         }
         calibrationProgress.isCapturing = false
         if calibrationProgress.attributionReady {
@@ -694,8 +690,7 @@ public final class WheelSeeController: ObservableObject {
         guard preferencesBeforeCalibration != nil || calibrationProgress.isCapturing else { return }
         let previous = preferencesBeforeCalibration
         preferencesBeforeCalibration = nil
-        scrollTap?.stop()
-        scrollTap = nil
+        stopScrollTap()
         engineStorage.withLock { bundle in
             bundle.calibrationGeneration &+= 1
             bundle.calibrationAccumulator = nil
@@ -773,8 +768,7 @@ public final class WheelSeeController: ObservableObject {
             refreshPermissions()
             return false
         }
-        scrollTap?.stop()
-        scrollTap = nil
+        stopScrollTap()
 
         engineStorage.withLock { bundle in
             bundle.calibrationGeneration &+= 1
@@ -825,6 +819,14 @@ public final class WheelSeeController: ObservableObject {
         let before = permissions
         let detected = Self.detectKnownDriverPresence()
         if driverPresence != detected.presence { driverPresence = detected.presence }
+        if routingDiagnosticsActive {
+            let current = detected.presence.scanComplete && detected.presence.openLogiCount == 0
+                && detected.optionsPlusPIDs.count == 1 ? detected.optionsPlusPIDs.first : nil
+            if current != annotatedDiagnosticDriverPID || !detected.presence.scanComplete {
+                annotatedEvidence?.withLock { $0.interrupt() }
+                endRoutingDiagnostics()
+            }
+        }
         if preferencesBeforeCalibration == nil,
            preferences.verticalCompatibilityProfile != nil
             || preferences.autoRebindCalibration?.attributionMode == .hidppThumbWheelCorrelation
@@ -873,8 +875,7 @@ public final class WheelSeeController: ObservableObject {
             stopVerticalSetup(keepRequested: true, message: "Mouse access or driver changed. Recheck before trying again.")
         }
         if capturePermissionLost && (calibrationProgress.isCapturing || calibrationProgress.attributionReady) {
-            scrollTap?.stop()
-            scrollTap = nil
+            stopScrollTap()
             engineStorage.withLock { bundle in
                 bundle.calibrationGeneration &+= 1
                 bundle.calibrationAccumulator = nil
@@ -894,8 +895,7 @@ public final class WheelSeeController: ObservableObject {
             return bundle.engine.isSuspended
         }
         if !perms.isReadyForActiveTap && !calibrationProgress.isCapturing {
-            scrollTap?.stop()
-            scrollTap = nil
+            stopScrollTap()
         }
         if let monitor = hidMonitor, !suspended || !perms.inputMonitoringGranted {
             let topologyChanged = !monitor.isLiveHIDMonitoring && perms.inputMonitoringGranted
@@ -918,8 +918,7 @@ public final class WheelSeeController: ObservableObject {
         }
         if suspended {
             if verticalSetupCapturing { stopVerticalSetup(keepRequested: false, message: "") }
-            scrollTap?.stop()
-            scrollTap = nil
+            stopScrollTap()
             syncPublishedState()
             return
         }
@@ -933,15 +932,13 @@ public final class WheelSeeController: ObservableObject {
             refreshConnectedDevicesIfNeeded()
         }
         if !perms.isReadyForActiveTap && !calibrationProgress.isCapturing {
-            scrollTap?.stop()
-            scrollTap = nil
+            stopScrollTap()
         } else if perms.isReadyForActiveTap && !calibrationProgress.isCapturing
                   && !verticalSetupCapturing && preferencesBeforeCalibration == nil {
             let healthy = anyRouteReady && (scrollTap?.isRunning ?? false)
             if !healthy { attemptSafeRecoveryIfEligible() }
             if !anyRouteReady && scrollTap?.isRunning == true {
-                scrollTap?.stop()
-                scrollTap = nil
+                stopScrollTap()
             }
         }
         syncPublishedState()
@@ -964,19 +961,66 @@ public final class WheelSeeController: ObservableObject {
     }
 
     public func beginRoutingDiagnostics() {
-        guard let tap = scrollTap, tap.isRunning, tap.mode == .active else { return }
-        tap.beginRoutingDiagnostics()
-        engineStorage.withLock { $0.routingInputEvidence = ScrollRoutingDiagnostics() }
+        guard !routingDiagnosticsActive, let tap = scrollTap, tap.isRunning,
+              tap.mode == .active else { return }
+        // The secondary observer is read-only, explicitly attended, and bounded
+        // even if main-actor stop is delayed. Failure never blocks active zoom.
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ 45_000_000_000
+        let evidence = LockedBox(AnnotatedScrollEvidence())
+        let driver = Self.resolveUniqueVerifiedOptionsPlusAgentPID()
+        annotatedDiagnosticDriverPID = driver
+        evidence.withLock { $0.start() }
+        let observer = ScrollEventTap(mode: .listenOnly, zoomAdapter: zoomAdapter,
+            classifyHandler: { _ in .passThrough(.inactiveState) },
+            annotatedDiagnosticObserver: { event in
+                evidence.withLock {
+                    guard DispatchTime.now().uptimeNanoseconds < deadline else {
+                        $0.stop()
+                        return
+                    }
+                    AnnotatedScrollProbe.observe(event, verifiedDriverPID: driver, evidence: &$0)
+                }
+            },
+            tapDisabledHandler: { _ in
+                evidence.withLock { $0.interrupt() }
+                return false
+            }, emitFailureHandler: { _ in })
+        if observer.start(timeoutSeconds: 1) {
+            annotatedDiagnosticTap = observer
+        } else {
+            evidence.set(.init())
+        }
+        annotatedEvidence = evidence
+        tap.beginRoutingDiagnostics(deadlineNs: deadline)
+        engineStorage.withLock {
+            $0.routingInputEvidence = ScrollRoutingDiagnostics()
+            $0.routingEvidenceDeadlineNs = deadline
+        }
         routingDiagnosticsReport = nil
         routingDiagnosticsActive = true
+        routingDiagnosticTimeout = Task { @MainActor [weak self] in
+            let now = DispatchTime.now().uptimeNanoseconds
+            try? await Task.sleep(nanoseconds: deadline > now ? deadline - now : 0)
+            guard !Task.isCancelled else { return }
+            self?.endRoutingDiagnostics()
+        }
     }
 
     public func endRoutingDiagnostics() {
+        routingDiagnosticTimeout?.cancel()
+        routingDiagnosticTimeout = nil
+        // Freeze both reports before waiting for secondary tap teardown.
+        var report = scrollTap?.endRoutingDiagnostics()
         let input = engineStorage.withLock { bundle -> ScrollRoutingDiagnostics? in
-            defer { bundle.routingInputEvidence = nil }
+            defer { bundle.routingInputEvidence = nil; bundle.routingEvidenceDeadlineNs = 0 }
             return bundle.routingInputEvidence
         }
-        var report = scrollTap?.endRoutingDiagnostics()
+        annotatedEvidence?.withLock { $0.stop() }
+        annotatedDiagnosticTap?.stop()
+        annotatedDiagnosticTap = nil
+        report?.annotatedScroll = annotatedEvidence?.get() ?? .init()
+        annotatedEvidence = nil
+        annotatedDiagnosticDriverPID = nil
         report?.selectedHIDHorizontal = input?.selectedHIDHorizontal ?? 0
         report?.selectedHIDVertical = input?.selectedHIDVertical ?? 0
         report?.selectedHIDPPReports = input?.selectedHIDPPReports ?? 0
@@ -985,14 +1029,19 @@ public final class WheelSeeController: ObservableObject {
         routingDiagnosticsActive = false
     }
 
+    private func stopScrollTap() {
+        // Stop the active filter first; diagnostic teardown must not delay fail-open.
+        scrollTap?.stop()
+        if routingDiagnosticsActive { endRoutingDiagnostics() }
+        scrollTap = nil
+    }
+
     private func ensureScrollTapRunning(mode: ScrollEventTap.Mode) {
         guard !isTerminating, checkRunningExecutable() else { return }
         if let existing = scrollTap, existing.isRunning, existing.mode == mode {
             return
         }
-        if routingDiagnosticsActive { endRoutingDiagnostics() }
-        scrollTap?.stop()
-        scrollTap = nil
+        stopScrollTap()
         let storage = engineStorage
         let geometry = verticalGeometry
         let binaryGuard = executableGuard
@@ -1092,30 +1141,29 @@ public final class WheelSeeController: ObservableObject {
                     }
                 }
             },
-            tapDisabledHandler: { [weak self] timestampNs in
+            tapDisabledHandler: { timestampNs in
                 // Exceptional disable/recovery only, never the normal input callback.
-                if binaryGuard?.isCurrent() == false {
-                    Task { @MainActor [weak self] in _ = self?.checkRunningExecutable() }
-                    return false
-                }
-                let allow = storage.withLock { bundle in
+                if binaryGuard?.isCurrent() == false { return false }
+                return storage.withLock { bundle in
                     bundle.engine.handleTapDisabled(at: timestampNs)
                 }
-                if !allow {
-                    Task { @MainActor [weak self] in
-                        self?.scrollTap = nil
-                        self?.syncPublishedState()
-                    }
+            },
+            tapRecoveryStoppedHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.checkRunningExecutable() else { return }
+                    guard self.scrollTap?.isRunning != true else { return }
+                    if self.routingDiagnosticsActive { self.endRoutingDiagnostics() }
+                    self.scrollTap = nil
+                    self.syncPublishedState()
                 }
-                return allow
             },
             emitFailureHandler: { [weak self] _ in
                 storage.withLock { bundle in
                     bundle.engine.invalidate(reason: .nativeRouteFailed)
                 }
                 Task { @MainActor [weak self] in
-                    self?.scrollTap?.stop()
-                    self?.scrollTap = nil
+                    if self?.routingDiagnosticsActive == true { self?.endRoutingDiagnostics() }
+                    self?.stopScrollTap()
                     self?.syncPublishedState()
                 }
             }
@@ -1172,8 +1220,7 @@ public final class WheelSeeController: ObservableObject {
         if let target = calibrationProgress.targetDevice,
            (calibrationProgress.isCapturing || calibrationProgress.attributionReady),
            !devices.contains(where: { $0.registryEntryID == target.registryEntryID && $0.senderRegistryIDs == target.senderRegistryIDs }) {
-            scrollTap?.stop()
-            scrollTap = nil
+            stopScrollTap()
             engineStorage.withLock { bundle in
                 bundle.calibrationGeneration &+= 1
                 bundle.calibrationAccumulator = nil
@@ -1188,8 +1235,7 @@ public final class WheelSeeController: ObservableObject {
             ensureScrollTapRunning(mode: .active)
             preferencesStore.save(preferences)
         } else if !anyRouteReady && !calibrationProgress.isCapturing && !verticalSetupCapturing {
-            scrollTap?.stop()
-            scrollTap = nil
+            stopScrollTap()
         }
         scheduleRecoveryIfNeeded()
     }
@@ -1202,8 +1248,7 @@ public final class WheelSeeController: ObservableObject {
         recoveryTask = nil
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
-        scrollTap?.stop()
-        scrollTap = nil
+        stopScrollTap()
         let stillSuspended: Bool = engineStorage.withLock { bundle in
             bundle.calibrationGeneration &+= 1
             bundle.calibrationAccumulator = nil
@@ -1295,8 +1340,7 @@ public final class WheelSeeController: ObservableObject {
         }
         syncPublishedState()
         if suspended {
-            scrollTap?.stop()
-            scrollTap = nil
+            stopScrollTap()
             return
         }
         if anyRouteReady && (rebound || scrollTap == nil || !(scrollTap?.isRunning ?? false)) {
@@ -1342,10 +1386,10 @@ public final class WheelSeeController: ObservableObject {
         guard !executableReplaced else { return false }
         guard executableGuard?.isCurrent() != false else {
             executableReplaced = true
+            if routingDiagnosticsActive { endRoutingDiagnostics() }
             if verticalSetupRequested { stopVerticalSetup(keepRequested: false, message: "") }
             verticalGeometry.invalidate()
-            scrollTap?.stop()
-            scrollTap = nil
+            stopScrollTap()
             hidMonitor?.stop()
             hidMonitor = nil
             recoveryTask?.cancel()
@@ -1468,8 +1512,9 @@ public final class WheelSeeController: ObservableObject {
 
     private func syncPublishedState() {
         if routingDiagnosticsActive && !(scrollTap?.isRunning ?? false) {
-            engineStorage.withLock { $0.routingInputEvidence = nil }
-            routingDiagnosticsActive = false
+            // Preserve the stopped generation's aggregate receipt while the
+            // tap is still owned; no new listeners, no raw input retained.
+            endRoutingDiagnostics()
         }
         let snap = engineStorage.withLock { bundle in
             (

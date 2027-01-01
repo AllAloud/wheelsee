@@ -134,11 +134,11 @@ public struct DeltaNormalizer: Sendable, Equatable {
             return .absorbSubUnitCarry
         }
 
-        let clampedInt64 = max(
-            -Int64(Self.maxClampedPrimaryDelta),
-            min(Int64(Self.maxClampedPrimaryDelta), Int64(truncated))
-        )
-        let primary = Int32(clampedInt64)
+        // Clamp in the finite floating-point domain before converting.
+        // An extreme but finite input can exceed Int64's range (including
+        // Double(Int64.max), which rounds upward). Converting first traps.
+        let limit = Double(Self.maxClampedPrimaryDelta)
+        let primary = Int32(max(-limit, min(limit, truncated)))
         let residual = accumulated - Double(primary)
         // Only keep residual within (-1, 1); if clamped at extreme speed, drop overflow carry.
         fractionalCarry = abs(residual) < 1.0 ? residual : 0.0

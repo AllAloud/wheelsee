@@ -70,3 +70,35 @@ requires live per-event driver and raw-device evidence. No general user must
 install Logitech software; general horizontal devices remain unchanged.
 First-run independent vertical-only observation/calibration without an existing
 Options+ profile is an open onboarding improvement, not claimed in this preview.
+
+### Additional preview diagnostic isolation (2027-01-01)
+
+Owner observed horizontal leakage on an earlier preview; build 12 has not
+been installed/tested. Its existing positive phased Options+ path zeros the
+three public axis-2 representations but passes the copied phase envelope.
+The optional backing readback witness can report nonzero underlying X, unknown
+or shared backing; it cannot prove downstream delivery or authorize writes.
+Mixed/vertical, genuine momentum, unknown source, concurrent activity,
+exhausted/expired HID++ evidence and unproven direct/synthetic overlap remain
+original events. Zeroing a horizontal component of a mixed event is not
+admissible merely from a verified driver PID, selected device, or nearby raw
+thumbwheel report: two axes may be independently user-intended; mixed phase
+and inaccessible backing cannot be safely reconciled. Do not split/repost,
+drop phase envelopes or write private backing prior to attended evidence.
+
+The existing broad reason histogram mixes ordinary vertical traffic with
+horizontal-bearing originals. Add a bounded secondary histogram for originals
+carrying horizontal displacement, and timeout/user-input tap disabling,
+re-enable request and policy stop counters. Recover the opt-in aggregate
+report before dropping the stopped tap on policy denial/emit failure/executable
+replacement so diagnostics are not silently lost. Re-enable is a request,
+not proof of uninterrupted input; events arriving outside a running tap are
+not measured. No raw event, PID, timestamp, coordinates, history or new
+listener retained. The controller's policy denial notification follows the
+recorded result, not an early task racing diagnostic capture.
+
+Separately fix a proven defensive overflow in normalized displacement:
+even finite Double values can exceed Int64; clamp into ±500 before conversion
+to Int32, preserve fractional carry and ordinary output. This prevents a
+synthetic extreme input from crashing interception, but is not evidence this
+caused the owner's actual leakage.

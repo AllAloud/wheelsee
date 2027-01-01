@@ -496,10 +496,43 @@ final class WheelSeeMacOSTests: XCTestCase {
         XCTAssertEqual(report.original, 5)
         XCTAssertEqual(report.momentumOriginal, 4)
         XCTAssertEqual(report.verticalOrMixedOriginal, 3)
+        XCTAssertEqual(report.horizontalOriginal, 2)
+        XCTAssertEqual(report.horizontalOriginalReasons[.trackpadOrMomentumPhase], 1)
+        XCTAssertEqual(report.horizontalOriginalReasons[.verticalOrMixedAxis], 1)
+        XCTAssertEqual(report.reasons[.trackpadOrMomentumPhase], 2)
+        XCTAssertEqual(report.reasons[.verticalOrMixedAxis], 3)
         XCTAssertEqual(report.consumed, 1)
         XCTAssertEqual(report.zoomPosted, 1)
         XCTAssertNil(tap.endRoutingDiagnostics())
         tap.stop()
+    }
+
+    func testTapDisableDiagnosticsSurvivePolicyDeniedRecovery() throws {
+        let cases: [(CGEventType, Bool)] = [(.tapDisabledByTimeout, true), (.tapDisabledByUserInput, false)]
+        for (type, timeout) in cases {
+            let reported = LockedBox(false)
+            let tap = ScrollEventTap(
+                classifyHandler: { _ in .passThrough(.inactiveState) },
+                tapDisabledHandler: { _ in false },
+                tapRecoveryStoppedHandler: { reported.set(true) },
+                emitFailureHandler: { _ in }
+            )
+            tap.forceRunningStateForTesting(generation: 1)
+            tap.beginRoutingDiagnostics()
+            let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                wheelCount: 2, wheel1: 0, wheel2: 1, wheel3: 0))
+            let result = try XCTUnwrap(tap.handleTapEvent(generation: 1, proxy: nil, type: type, event: event))
+            XCTAssertTrue(result.takeUnretainedValue() === event)
+            XCTAssertFalse(tap.isRunning)
+            XCTAssertTrue(reported.get())
+            let report = try XCTUnwrap(tap.endRoutingDiagnostics())
+            XCTAssertEqual(report.tapDisabledByTimeout, timeout ? 1 : 0)
+            XCTAssertEqual(report.tapDisabledByUserInput, timeout ? 0 : 1)
+            XCTAssertEqual(report.tapReenableIssued, 0)
+            XCTAssertEqual(report.tapRecoveryStopped, 1)
+            XCTAssertEqual(report.seen, 0, "Disable notifications are not scroll input")
+            tap.stop()
+        }
     }
 
     func testDiscreteAndNegativeNativeZoomEventConstruction() {

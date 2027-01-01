@@ -619,6 +619,25 @@ final class WheelSeeCoreTests: XCTestCase {
         )
     }
 
+    func testExtremeFiniteHorizontalInputClampsBeforeIntegerConversion() {
+        let cases: [(Int64, Int32)] = [(Int64.max, 500), (Int64.min, -500)]
+        for (raw, expected) in cases {
+            var normalizer = DeltaNormalizer()
+            let event = ScrollEventSnapshot(timestampNs: 1, isContinuous: true, pointAxis2: raw)
+            XCTAssertEqual(normalizer.normalize(snapshot: event, direction: .normal, sensitivity: 5),
+                .emit(NormalizedZoomDelta(isContinuous: true, primaryDelta: expected, fixedPtDelta: Double(expected))))
+            XCTAssertEqual(normalizer.fractionalCarry, 0)
+        }
+        for value in [Double.greatestFiniteMagnitude, -Double.greatestFiniteMagnitude] {
+            var normalizer = DeltaNormalizer()
+            let event = ScrollEventSnapshot(timestampNs: 1, fixedPtAxis2: value)
+            let expected: Int32 = value > 0 ? 500 : -500
+            XCTAssertEqual(normalizer.normalize(snapshot: event, direction: .normal, sensitivity: 1),
+                .emit(NormalizedZoomDelta(isContinuous: false, primaryDelta: expected, fixedPtDelta: Double(expected))))
+            XCTAssertEqual(normalizer.fractionalCarry, 0)
+        }
+    }
+
     func testFractionalCarryResetsImmediatelyOnDirectionReversalAndIdleGap() {
         var normalizer = DeltaNormalizer(idleResetNs: 250_000_000)
 
