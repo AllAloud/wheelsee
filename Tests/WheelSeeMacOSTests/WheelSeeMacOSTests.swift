@@ -5,6 +5,149 @@ import XCTest
 @testable import WheelSeeMacOS
 
 final class WheelSeeMacOSTests: XCTestCase {
+    func testAttendedGeometryTrialCannotOutliveExactGenerationOrDeadline() throws {
+        typealias Sampler = VerticalZoomGeometrySampler
+        let sample = RawHIDWheelSample(timestampNs: 100_000_000, registryEntryID: 123,
+                                      axis: .vertical, rawDelta: 6)
+        let physical = CGPoint(x: 200, y: 200)
+        let geometry = VerticalZoomGeometry(display: CGRect(x: 0, y: 0, width: 1000, height: 800),
+                                            center: CGPoint(x: 500, y: 400), factor: 2)
+        let witness = VerticalWindowWitness(windowID: 1, ownerPID: 2,
+                                            bounds: CGRect(x: 0, y: 0, width: 1000, height: 800))
+        func reading(_ ticket: Sampler.Ticket) -> Sampler.Reading {
+            Sampler.Reading(sample: sample, generation: ticket.generation, sampledAt: 103_000_000,
+                physical: physical, geometry: geometry, useWindowLocation: ticket.trial?.useWindowLocation ?? false,
+                witness: ticket.trial?.useWindowLocation == true ? witness : nil, trial: ticket.trial)
+        }
+        var state = Sampler.State()
+        state.beginTrial(deadline: 110_000_000, display: 1, deeper: true)
+        let oldTicket = try XCTUnwrap(state.beginRequest(now: 100_000_000))
+        let old = reading(oldTicket)
+        // Expiration happens while an asynchronous trial request is outstanding.
+        XCTAssertNil(state.beginRequest(now: 110_000_000))
+        XCTAssertNil(state.trial)
+        XCTAssertNotEqual(state.generation, oldTicket.generation)
+        state.complete(oldTicket, reading: old, status: "old", invalidatedContext: false, now: 111_000_000)
+        XCTAssertNil(state.reading)
+        XCTAssertNil(state.consume(sample: sample, event: physical, now: 111_000_000))
+        XCTAssertFalse(state.authorizes(old, now: 111_000_000))
+
+        // Even if another trial with the same display/other fields is started,
+        // its new generation cannot authorize a previously consumed reading.
+        state.beginTrial(deadline: 120_000_000, display: 1, deeper: true)
+        let currentTicket = try XCTUnwrap(state.beginRequest(now: 111_000_000))
+        let current = reading(currentTicket)
+        state.complete(currentTicket, reading: current, status: "current", invalidatedContext: false, now: 112_000_000)
+        let selection = try XCTUnwrap(state.consume(sample: sample, event: physical, now: 113_000_000))
+        XCTAssertEqual(selection.target, CGPoint(x: 350, y: 300))
+        XCTAssertNotNil(selection.witness)
+        XCTAssertTrue(state.authorizes(selection.authorization, now: 114_000_000))
+        XCTAssertFalse(state.authorizes(old, now: 114_000_000))
+        XCTAssertFalse(state.authorizes(selection.authorization, now: 120_000_000))
+        XCTAssertNil(state.trial)
+
+        // Context invalidation and late completion cannot re-arm a reading.
+        state.beginTrial(deadline: 140_000_000, display: 1, deeper: true)
+        let pending = try XCTUnwrap(state.beginRequest(now: 115_000_000))
+        let pendingReading = reading(pending)
+        state.invalidate(status: "context changed")
+        state.complete(pending, reading: pendingReading, status: "stale", invalidatedContext: false, now: 116_000_000)
+        XCTAssertNil(state.reading)
+        XCTAssertFalse(state.authorizes(pendingReading, now: 116_000_000))
+
+        // Baseline with known mode has a separate, nil-trial generation and
+        // remains possible on the next matched fresh raw sample, not old trial.
+        let ordinaryTicket = try XCTUnwrap(state.beginRequest(now: 117_000_000))
+        let ordinary = reading(ordinaryTicket)
+        state.complete(ordinaryTicket, reading: ordinary, status: "ordinary", invalidatedContext: false, now: 118_000_000)
+        let ordinarySelection = try XCTUnwrap(state.consume(sample: sample, event: physical, now: 119_000_000))
+        XCTAssertNil(ordinarySelection.witness)
+        XCTAssertTrue(state.authorizes(ordinarySelection.authorization, now: 125_000_000))
+        XCTAssertFalse(state.authorizes(ordinarySelection.authorization, now: 125_000_001))
+        state.invalidate(status: "disabled")
+        XCTAssertFalse(state.authorizes(ordinarySelection.authorization, now: 119_000_000))
+
+        // An attested read cannot be accepted by a missing trial even if both
+        // raw/geometry timestamps are fresh. The generation also participates.
+        XCTAssertNil(current.target(sample: sample, event: physical, now: 112_000_000, currentTrial: nil))
+
+        // Completion independently detects expiration without another request
+        // or main-thread status poll. A result exactly at deadline is too late.
+        state.beginTrial(deadline: 120_000_000, display: 1, deeper: true)
+        let late = try XCTUnwrap(state.beginRequest(now: 119_000_000))
+        state.complete(late, reading: reading(late), status: "late",
+            invalidatedContext: false, now: 120_000_000)
+        XCTAssertNil(state.trial)
+        XCTAssertNil(state.reading)
+        XCTAssertNotEqual(state.generation, late.generation)
+
+        // Re-enrolling while the old queue is running, even with identical
+        // deadline and display, never publishes the old trial result.
+        state.beginTrial(deadline: 150_000_000, display: 1, deeper: true)
+        let replaced = try XCTUnwrap(state.beginRequest(now: 118_000_000))
+        state.beginTrial(deadline: 150_000_000, display: 1, deeper: true)
+        XCTAssertNil(state.beginRequest(now: 119_000_000))
+        state.complete(replaced, reading: reading(replaced), status: "old",
+            invalidatedContext: false, now: 120_000_000)
+        XCTAssertNil(state.reading)
+        XCTAssertNotEqual(state.trial, replaced.trial)
+
+        // A read that detects a changed context invalidates the attestation,
+        // even if the callback happens before the five-minute deadline.
+        let changed = try XCTUnwrap(state.beginRequest(now: 121_000_000))
+        state.complete(changed, reading: reading(changed), status: "context",
+            invalidatedContext: true, now: 122_000_000)
+        XCTAssertNil(state.trial)
+        XCTAssertNil(state.reading)
+        XCTAssertFalse(state.authorizes(reading(changed), now: 123_000_000))
+    }
+
+    func testExperimentalWindowLocationCopyAndRecipientHold() throws {
+        let witness = VerticalWindowWitness(windowID: 9001, ownerPID: 9002,
+            bounds: CGRect(x: 360, y: 270, width: 500, height: 400))
+        XCTAssertEqual(witness.correctedLocal(originalGlobal: CGPoint(x: 400, y: 300),
+            originalLocal: CGPoint(x: 40, y: 30), targetGlobal: CGPoint(x: 460, y: 360)),
+            CGPoint(x: 100, y: 90))
+        XCTAssertEqual(witness.correctedLocal(originalGlobal: CGPoint(x: 400, y: 300),
+            originalLocal: CGPoint(x: 40, y: 370), targetGlobal: CGPoint(x: 460, y: 360)),
+            CGPoint(x: 100, y: 310))
+        XCTAssertNil(witness.correctedLocal(originalGlobal: CGPoint(x: 400, y: 300),
+            originalLocal: CGPoint(x: 40, y: 30), targetGlobal: CGPoint(x: 200, y: 200)))
+        XCTAssertNil(witness.correctedLocal(originalGlobal: CGPoint(x: 400, y: 300),
+            originalLocal: CGPoint(x: 5, y: 30), targetGlobal: CGPoint(x: 460, y: 360)))
+        XCTAssertNil(witness.correctedLocal(originalGlobal: CGPoint(x: 400, y: 470),
+            originalLocal: CGPoint(x: 40, y: 200), targetGlobal: CGPoint(x: 460, y: 360)))
+        for phase: Int64 in [0, 1, 2, 4] {
+            for delta: Int32 in [-10, 10] {
+                let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                    wheelCount: 1, wheel1: delta, wheel2: 0, wheel3: 0))
+                event.location = CGPoint(x: 400, y: 300)
+                event.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+                let originalLocal = CGPoint(x: 40, y: 30)
+                guard ws_spi_set_window_location(event, originalLocal) else {
+                    throw XCTSkip("Optional window-local SPI unavailable")
+                }
+                let snapshot = ScrollEventTap.snapshotEvent(event, timestampNs: 42)
+                XCTAssertNil(ScrollEventTap.correctedVerticalWindowEvent(event, snapshot: snapshot,
+                    target: CGPoint(x: 460, y: 360), witness: witness))
+                let copy = try XCTUnwrap(event.copy())
+                copy.location = CGPoint(x: 460, y: 360)
+                XCTAssertTrue(ws_spi_set_window_location(copy, CGPoint(x: 100, y: 90)))
+                var local = CGPoint.zero
+                XCTAssertTrue(ws_spi_read_window_location(copy, &local))
+                XCTAssertEqual(local, CGPoint(x: 100, y: 90))
+                XCTAssertEqual(copy.location, CGPoint(x: 460, y: 360))
+                XCTAssertTrue(ws_spi_read_window_location(event, &local))
+                XCTAssertEqual(local, originalLocal)
+                XCTAssertEqual(event.location, CGPoint(x: 400, y: 300))
+                XCTAssertEqual(ScrollEventTap.snapshotEvent(event, timestampNs: 42), snapshot)
+                XCTAssertEqual(copy.getIntegerValueField(.scrollWheelEventScrollPhase), phase)
+                XCTAssertEqual(copy.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
+                    event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
+            }
+        }
+    }
+
     func testNativeZoomEventConstructionAndField55ReadbackInMemory() {
         XCTAssertTrue(ws_spi_zoom_field_self_check())
         XCTAssertTrue(NativeZoomAdapter.performInMemorySelfCheck())
@@ -294,10 +437,10 @@ final class WheelSeeMacOSTests: XCTestCase {
         let sample = RawHIDWheelSample(timestampNs: 100_000_000, registryEntryID: 123,
                                       axis: .vertical, rawDelta: 6)
         let physical = CGPoint(x: 200, y: 200)
-        let reading = VerticalZoomGeometrySampler.Reading(sample: sample, sampledAt: 103_000_000,
+        let reading = VerticalZoomGeometrySampler.Reading(sample: sample, generation: 0, sampledAt: 103_000_000,
             physical: physical, geometry: VerticalZoomGeometry(
                 display: CGRect(x: 0, y: 0, width: 1000, height: 800),
-                center: CGPoint(x: 500, y: 400), factor: 2))
+                center: CGPoint(x: 500, y: 400), factor: 2), useWindowLocation: false, witness: nil, trial: nil)
         XCTAssertEqual(reading.target(sample: sample, event: physical, now: 105_000_000), CGPoint(x: 350, y: 300))
         XCTAssertNil(reading.target(sample: sample, event: physical, now: 102_000_000), "late result")
         XCTAssertNil(reading.target(sample: sample, event: physical, now: 125_000_001), "stale raw sample")

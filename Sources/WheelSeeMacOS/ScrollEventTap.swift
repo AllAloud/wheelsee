@@ -30,6 +30,8 @@ public struct ScrollRoutingDiagnostics: Equatable, Sendable {
     public var driverVerticalLocation = VerticalLocationProbeCounts()
     public var otherVerticalLocation = VerticalLocationProbeCounts()
     public var verticalLocationCorrected: UInt64 = 0
+    public var verticalWindowCandidates: UInt64 = 0
+    public var verticalWindowRejected: UInt64 = 0
     public var backingScroll = BackingScrollProbeCounts()
     public var verticalGeometryUnavailable: UInt64 = 0
     public var verticalCompatibilityAttributed: UInt64 = 0
@@ -64,7 +66,9 @@ public struct ScrollRoutingDiagnostics: Equatable, Sendable {
 public final class ScrollEventTap: @unchecked Sendable {
     public typealias EventCallback = @Sendable (ScrollEventSnapshot) -> ClassificationDecision
     public enum VerticalCompatibilityDecision: Sendable {
-        case notAttributed, geometryUnavailable, correctedTarget(CGPoint)
+        case notAttributed, geometryUnavailable
+        case correctedTarget(CGPoint, @Sendable () -> Bool)
+        case correctedWindowTarget(CGPoint, VerticalWindowWitness, @Sendable () -> Bool)
     }
     public typealias VerticalCompatibilityHandler = @Sendable (ScrollEventSnapshot, CGPoint) -> VerticalCompatibilityDecision
     public typealias DiagnosticObserver = @Sendable (ScrollEventSnapshot) -> Void
@@ -566,10 +570,27 @@ public final class ScrollEventTap: @unchecked Sendable {
                         routingDiagnostics?.verticalCompatibilityAttributed &+= 1
                         routingDiagnostics?.verticalGeometryUnavailable &+= 1
                     }
-                case .correctedTarget(let target):
+                case .correctedWindowTarget(let target, let witness, let isAuthorized):
+                    lock.withLock {
+                        routingDiagnostics?.verticalCompatibilityAttributed &+= 1
+                        routingDiagnostics?.verticalWindowCandidates &+= 1
+                    }
+                    if isAuthorized(),
+                       let corrected = Self.correctedVerticalWindowEvent(event, snapshot: snapshot,
+                        target: target, witness: witness), isCurrentRunningGeneration(eventGeneration),
+                       VerticalLocationPolicy.isFreshEvent(timestampNs: event.timestamp, nowNs: DispatchTime.now().uptimeNanoseconds),
+                       isAuthorized() {
+                        recordRoute(snapshot, .verticalCorrected)
+                        return Unmanaged.passRetained(corrected)
+                    }
+                    lock.withLock { routingDiagnostics?.verticalWindowRejected &+= 1 }
+                case .correctedTarget(let target, let isAuthorized):
                     lock.withLock { routingDiagnostics?.verticalCompatibilityAttributed &+= 1 }
-                    if let corrected = Self.correctedVerticalLocationEvent(event, snapshot: snapshot, target: target),
-                       isCurrentRunningGeneration(eventGeneration) {
+                    if isAuthorized(),
+                       let corrected = Self.correctedVerticalLocationEvent(event, snapshot: snapshot, target: target),
+                       isCurrentRunningGeneration(eventGeneration),
+                       VerticalLocationPolicy.isFreshEvent(timestampNs: event.timestamp, nowNs: DispatchTime.now().uptimeNanoseconds),
+                       isAuthorized() {
                         recordRoute(snapshot, .verticalCorrected)
                         return Unmanaged.passRetained(corrected)
                     }
@@ -689,6 +710,26 @@ public final class ScrollEventTap: @unchecked Sendable {
         let after = snapshotEvent(copy, timestampNs: snapshot.timestampNs)
         guard after == before, copy.timestamp == event.timestamp, copy.flags == event.flags,
               copy.type == event.type, copy.location == target else { return nil }
+        return copy
+    }
+
+    /// Same already-annotated recipient only. Public global setter resets
+    /// the window-local location; private setter is applied last to our copy.
+    /// Never repost, never write window/PID routing fields or alter momentum.
+    internal static func correctedVerticalWindowEvent(_ event: CGEvent, snapshot: ScrollEventSnapshot,
+        target: CGPoint, witness: VerticalWindowWitness) -> CGEvent? {
+        guard witness.matchesRecipient(event) else { return nil }
+        var beforeLocal = CGPoint.zero
+        guard ws_spi_read_window_location(event, &beforeLocal),
+              let local = witness.correctedLocal(originalGlobal: event.location,
+                  originalLocal: beforeLocal, targetGlobal: target),
+              let copy = correctedVerticalLocationEvent(event, snapshot: snapshot, target: target),
+              witness.matchesRecipient(copy), ws_spi_set_window_location(copy, local),
+              witness.matchesRecipient(copy), copy.location == target,
+              snapshotEvent(copy, timestampNs: snapshot.timestampNs) == snapshot,
+              copy.timestamp == event.timestamp, copy.flags == event.flags, copy.type == event.type else { return nil }
+        var afterLocal = CGPoint.zero
+        guard ws_spi_read_window_location(event, &afterLocal), afterLocal == beforeLocal else { return nil }
         return copy
     }
 

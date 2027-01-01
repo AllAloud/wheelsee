@@ -113,9 +113,22 @@ struct MenuBarContentView: View {
                 .accessibilityHint("Optional full-screen Zoom compatibility trial. One display only; requires a verified Options+ mouse. Uses undocumented read-only geometry; preserves momentum. Off by default.")
                 if controller.preferences.verticalCompatibilityEnabled {
                     Text(controller.verticalCompatibilityActive
-                        ? "Trial armed for Full Screen Zoom on one display. Turn off immediately if vertical scrolling worsens."
+                        ? "Mouse and driver ready. Geometry must also be verified."
                         : "Requires a uniquely verified Options+ mouse and both permissions. Normal scroll is unchanged.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(controller.verticalCompatibilityGeometryStatus)
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if controller.verticalCompatibilityActive {
+                        Button("Confirm Full Screen Zoom — test for 5 min") {
+                            controller.startAttendedVerticalTrial(useWindowLocation: false)
+                        }
+                        .accessibilityHint("Only start if macOS is currently magnified using Full Screen Zoom, not Split Screen or Picture in Picture.")
+                        Button("Test deeper same-window route — 5 min") {
+                            controller.startAttendedVerticalTrial(useWindowLocation: true)
+                        }
+                        .accessibilityHint("Experimental. Only start if currently magnified using Full Screen Zoom. Leaves unproven recipients unchanged.")
+                        Button("End attended trial") { controller.stopAttendedVerticalTrial() }
+                    }
                 }
             }
             if !controller.executableReplaced && (controller.verticalSetupRequested
@@ -355,6 +368,8 @@ struct MenuBarContentView: View {
                     Text("Observed input: \(report.selectedHIDHorizontal) selected HID horizontal, \(report.selectedHIDVertical) vertical, \(report.selectedHIDPPReports) selected HID++ reports (\(report.selectedHIDPPRotations) rotations).")
                         .font(.caption2)
                         .fixedSize(horizontal: false, vertical: true)
+                    Text("Deeper route: \(report.verticalWindowCandidates) candidates, \(report.verticalWindowRejected) same-window/copy holds.")
+                        .font(.caption2).foregroundStyle(.secondary)
                     Text("Test: \(report.seen) seen, \(report.zoomPosted) zoom posts, \(report.consumed) consumed, \(report.neutralized) zeroed copies, \(report.verticalLocationCorrected) vertical location corrections (\(report.verticalCompatibilityAttributed) attributed, \(report.verticalGeometryUnavailable) no valid geometry/target), \(report.original) original (\(report.horizontalOriginal) horizontal, \(report.verticalOrMixedOriginal) vertical/mixed, \(report.momentumOriginal) momentum), \(report.copyFailed) copy failures, \(report.emitFailed) emit failures, \(report.cancelledBeforeRoute) cancelled.")
                         .font(.caption2)
                         .fixedSize(horizontal: false, vertical: true)

@@ -36,6 +36,36 @@ bool ws_spi_read_zoom_geometry(CGPoint *center, double *factor) {
         && isfinite(center->x) && isfinite(center->y) && isfinite(*factor);
 }
 
+/* Factual ABI from Apple WebKit CoreGraphicsTestSPI.h, pinned
+ * 2b067ff578ade4f1c1278693ab92fa5e28ac9dd4, BSD-2-Clause-style.
+ * No implementation copied; no window/PID routing-field writes. */
+typedef CGPoint (*ws_window_location_get_fn)(CGEventRef);
+typedef void (*ws_window_location_set_fn)(CGEventRef, CGPoint);
+static ws_window_location_get_fn g_window_location_get = NULL;
+static ws_window_location_set_fn g_window_location_set = NULL;
+static void ws_resolve_window_location(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_window_location_get = (ws_window_location_get_fn)dlsym(RTLD_DEFAULT, "CGEventGetWindowLocation");
+        g_window_location_set = (ws_window_location_set_fn)dlsym(RTLD_DEFAULT, "CGEventSetWindowLocation");
+    });
+}
+bool ws_spi_read_window_location(CGEventRef event, CGPoint *point) {
+    if (!event || !point) return false;
+    ws_resolve_window_location();
+    if (!g_window_location_get) return false;
+    *point = g_window_location_get(event);
+    return isfinite(point->x) && isfinite(point->y);
+}
+bool ws_spi_set_window_location(CGEventRef copy, CGPoint point) {
+    if (!copy || !isfinite(point.x) || !isfinite(point.y)) return false;
+    ws_resolve_window_location();
+    if (!g_window_location_get || !g_window_location_set) return false;
+    g_window_location_set(copy, point);
+    CGPoint observed = g_window_location_get(copy);
+    return observed.x == point.x && observed.y == point.y;
+}
+
 typedef CFTypeRef _Nullable (*ws_CGEventCopyIOHIDEvent_fn)(CGEventRef _Nonnull event);
 typedef uint64_t (*ws_IOHIDEventGetSenderID_fn)(CFTypeRef _Nonnull hidEvent);
 
